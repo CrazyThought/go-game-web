@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { BoardSizeSelector } from '@go-game/ui';
 import type { BoardSize } from '@go-game/core';
@@ -8,12 +8,16 @@ import { useUIStore } from '../stores/uiStore';
 import { useStorage } from '../composables/useStorage';
 import LoadGameModal from '../components/modals/LoadGameModal.vue';
 import SavedGamesModal from '../components/modals/SavedGamesModal.vue';
+import { useAuthStore } from '../stores/authStore';
+import AuthModal from '../components/auth/AuthModal.vue';
 
 const router = useRouter();
 const gameStore = useGameStore();
 const uiStore = useUIStore();
 const storage = useStorage();
+const authStore = useAuthStore();
 const showSavedGames = ref(false);
+const showAuthModal = ref(false);
 
 function handleStartGame() {
   gameStore.reset(uiStore.selectedBoardSize);
@@ -31,6 +35,22 @@ function handleImportGame() {
 function handleGameLoaded() {
   router.push('/game');
 }
+
+onMounted(async () => {
+  // 邮箱验证回调：成功后 BFF 已写 cookie，这里刷新会话
+  await authStore.fetchMe();
+  // 处理回调失败参数（如链接过期），URL 形如 ?auth_error=xxx
+  const params = new URLSearchParams(window.location.search);
+  const authError = params.get('auth_error');
+  if (authError) {
+    uiStore.toast(authError, 'error');
+    window.history.replaceState({}, '', window.location.pathname);
+  }
+});
+
+async function handleLogout() {
+  await authStore.logout();
+}
 </script>
 
 <template>
@@ -41,6 +61,29 @@ function handleGameLoaded() {
     <div class="absolute inset-0 overflow-hidden pointer-events-none">
       <div class="absolute -top-32 -left-32 w-96 h-96 rounded-full bg-amber-200/20 blur-3xl" />
       <div class="absolute -bottom-32 -right-32 w-96 h-96 rounded-full bg-stone-300/15 blur-3xl" />
+    </div>
+
+    <!-- 登录 / 用户状态 -->
+    <div class="absolute top-4 right-4 z-20 flex items-center gap-2">
+      <template v-if="!authStore.isAuthenticated">
+        <button
+          class="px-4 py-2 rounded-lg bg-white/70 text-stone-700 shadow hover:bg-white transition-colors text-sm font-medium"
+          @click="showAuthModal = true"
+        >
+          登录 / 注册
+        </button>
+      </template>
+      <template v-else>
+        <span class="text-sm text-stone-600 max-w-[180px] truncate">
+          {{ authStore.user?.email }}
+        </span>
+        <button
+          class="px-3 py-2 rounded-lg bg-white/70 text-stone-700 shadow hover:bg-white transition-colors text-sm"
+          @click="handleLogout"
+        >
+          登出
+        </button>
+      </template>
     </div>
 
     <div class="relative w-full max-w-md">
@@ -152,6 +195,8 @@ function handleGameLoaded() {
     />
 
     <SavedGamesModal v-if="showSavedGames" @close="showSavedGames = false" />
+
+    <AuthModal v-if="showAuthModal" @close="showAuthModal = false" />
   </div>
 </template>
 

@@ -45,10 +45,13 @@ go-game-monorepo/
 │   │   │   ├── router/index.ts       # SPA 路由（/ → HomeView, /game → GameView）
 │   │   │   ├── stores/               # Pinia 状态管理
 │   │   │   │   ├── gameStore.ts      # 围棋游戏状态（封装 GoGame 实例）
+│   │   │   │   ├── authStore.ts      # 认证状态（登录/注册/登出/会话，fetch BFF API）
 │   │   │   │   └── uiStore.ts        # UI 状态（弹窗、通知、棋盘大小选择）
 │   │   │   ├── views/                # 页面级组件
 │   │   │   │   ├── HomeView.vue      # 初始页面
 │   │   │   │   └── GameView.vue      # 游戏主页面
+│   │   │   ├── components/auth/      # 认证组件
+│   │   │   │   └── AuthModal.vue     # 登录/注册弹窗
 │   │   │   ├── components/modals/    # 弹窗组件
 │   │   │   │   ├── ExitConfirmModal.vue   # 退出确认
 │   │   │   │   ├── GameOverModal.vue      # 对局结束
@@ -71,10 +74,12 @@ go-game-monorepo/
 │       │   │   ├── page.tsx          # 默认首页（Go Game BFF Server 占位）
 │       │   │   └── api/              # API Routes（所有接口返回 501 占位）
 │       │   │       ├── auth/
-│       │   │       │   ├── register/route.ts   # POST 注册
-│       │   │       │   ├── login/route.ts      # POST 登录
-│       │   │       │   ├── logout/route.ts     # POST 登出
-│       │   │       │   └── me/route.ts         # GET 当前用户
+│       │   │       │   ├── register/route.ts            # POST 注册（含 emailRedirectTo 邮箱验证 + 已注册判别 409）
+│       │   │       │   ├── login/route.ts               # POST 登录
+│       │   │       │   ├── logout/route.ts              # POST 登出
+│       │   │       │   ├── me/route.ts                  # GET 当前用户
+│       │   │       │   ├── callback/route.ts            # GET 邮箱验证回调（PKCE exchange → 302 回前端）
+│       │   │       │   └── resend-confirmation/route.ts # POST 重发注册确认邮件
 │       │   │       ├── rooms/
 │       │   │       │   ├── route.ts            # GET 列表 / POST 创建
 │       │   │       │   └── [id]/
@@ -207,21 +212,23 @@ territory: TerritoryResult   # 实时目数统计
 - 允许 `Authorization` 和 `Content-Type` header
 - 支持 Credentials 传递（cookie 认证）
 
-**API Routes 结构**（当前全部返回 501 "Not implemented yet"）：
+**API Routes 结构**（auth 模块已实现，rooms / ai 待实现）：
 
-| 方法 | 路径                    | 说明         | 状态   |
-| ---- | ----------------------- | ------------ | ------ |
-| POST | `/api/auth/register`    | 用户注册     | 🚧 501 |
-| POST | `/api/auth/login`       | 用户登录     | 🚧 501 |
-| POST | `/api/auth/logout`      | 用户登出     | 🚧 501 |
-| GET  | `/api/auth/me`          | 获取当前用户 | 🚧 501 |
-| GET  | `/api/rooms`            | 房间列表     | 🚧 501 |
-| POST | `/api/rooms`            | 创建房间     | 🚧 501 |
-| GET  | `/api/rooms/[id]`       | 房间详情     | 🚧 501 |
-| POST | `/api/rooms/[id]/join`  | 加入房间     | 🚧 501 |
-| POST | `/api/rooms/[id]/leave` | 离开房间     | 🚧 501 |
-| POST | `/api/rooms/[id]/moves` | 落子         | 🚧 501 |
-| POST | `/api/ai/move`          | AI 落子      | 🚧 501 |
+| 方法 | 路径                            | 说明                       | 状态      |
+| ---- | ------------------------------- | -------------------------- | --------- |
+| POST | `/api/auth/register`            | 用户注册（含邮箱验证回调） | ✅ 已实现 |
+| POST | `/api/auth/login`               | 用户登录                   | ✅ 已实现 |
+| POST | `/api/auth/logout`              | 用户登出                   | ✅ 已实现 |
+| GET  | `/api/auth/me`                  | 获取当前用户               | ✅ 已实现 |
+| GET  | `/api/auth/callback`            | 邮箱验证 PKCE 回调         | ✅ 已实现 |
+| POST | `/api/auth/resend-confirmation` | 重发注册确认邮件           | ✅ 已实现 |
+| GET  | `/api/rooms`                    | 房间列表                   | 🚧 501    |
+| POST | `/api/rooms`                    | 创建房间                   | 🚧 501    |
+| GET  | `/api/rooms/[id]`               | 房间详情                   | 🚧 501    |
+| POST | `/api/rooms/[id]/join`          | 加入房间                   | 🚧 501    |
+| POST | `/api/rooms/[id]/leave`         | 离开房间                   | 🚧 501    |
+| POST | `/api/rooms/[id]/moves`         | 落子                       | 🚧 501    |
+| POST | `/api/ai/move`                  | AI 落子                    | 🚧 501    |
 
 **联机对战数据流（通过 BFF）**：
 

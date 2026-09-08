@@ -23,15 +23,15 @@ pnpm build
 
 ## 2. 项目模块划分
 
-| 模块 | 包名 | 职责 | 状态 |
-|------|------|------|------|
-| 游戏引擎 | `@go-game/core` | 围棋棋谱规则、状态机、SGF 解析 | ✅ 已实现 |
-| UI 组件 | `@go-game/ui` | 棋盘 Canvas 渲染、信息面板、控制按钮 | ✅ 已实现 |
-| 本地存储 | `@go-game/storage` | IndexedDB（LocalForage）持久化 | ✅ 已实现 |
-| BFF 服务 | `@go-game/server` | Next.js API Routes，Infisical 密钥管理，Supabase 代理 | 🚧 框架就绪，接口待实现 |
-| AI 对战 | `@go-game/ai` | AI 引擎接口 | 🔧 预留（空壳） |
-| 网络对战 | `@go-game/network` | 联机通信层（Supabase Realtime 客户端） | 🔧 预留 |
-| Web 应用 | `@go-game/web` | 页面路由、状态管理、组合函数、弹窗 | ✅ 已实现 |
+| 模块     | 包名               | 职责                                                  | 状态                    |
+| -------- | ------------------ | ----------------------------------------------------- | ----------------------- |
+| 游戏引擎 | `@go-game/core`    | 围棋棋谱规则、状态机、SGF 解析                        | ✅ 已实现               |
+| UI 组件  | `@go-game/ui`      | 棋盘 Canvas 渲染、信息面板、控制按钮                  | ✅ 已实现               |
+| 本地存储 | `@go-game/storage` | IndexedDB（LocalForage）持久化                        | ✅ 已实现               |
+| BFF 服务 | `@go-game/server`  | Next.js API Routes，Infisical 密钥管理，Supabase 代理 | 🚧 框架就绪，接口待实现 |
+| AI 对战  | `@go-game/ai`      | AI 引擎接口                                           | 🔧 预留（空壳）         |
+| 网络对战 | `@go-game/network` | 联机通信层（Supabase Realtime 客户端）                | 🔧 预留                 |
+| Web 应用 | `@go-game/web`     | 页面路由、状态管理、组合函数、弹窗                    | ✅ 已实现               |
 
 ## 3. 已实现功能清单
 
@@ -64,15 +64,38 @@ pnpm build
 - [x] Supabase 客户端三层模式（server / admin / client）
 - [x] CORS 配置（允许 localhost:3000 跨域）
 - [x] API Routes 路由骨架搭好（auth / rooms / ai 三大模块）
+- [x] **auth 认证四接口**：register / login / logout / me（见 3.2.1）
+- [x] **邮箱验证回调**：`GET /api/auth/callback`（PKCE 会话换取，见 3.2.2）
+
+#### 3.2.1 auth 认证接口（已实现）
+
+- `POST /api/auth/register` — `supabase.auth.signUp()`，支持 `redirectBase` 构造邮箱验证回调地址；已注册邮箱（identities 为空）返回 409 `EMAIL_ALREADY_REGISTERED`
+- `POST /api/auth/login` — `supabase.auth.signInWithPassword()` + cookie 写入
+- `POST /api/auth/logout` — `supabase.auth.signOut()` + cookie 清除
+- `GET /api/auth/me` — `supabase.auth.getUser()`，未登录返回 401
+- `POST /api/auth/resend-confirmation` — 对已注册但未验证邮箱重发确认邮件（`resend({ type: 'signup' })`）
+
+#### 3.2.2 邮箱验证回调链路（PKCE）
+
+- 触发前提：Supabase 开启「Confirm email」
+- `register` 传入 `redirectBase`（前端 origin）→ BFF 构造 `emailRedirectTo = {redirectBase}/api/auth/callback?next={redirectBase}`
+- 邮件点击后 Supabase 带 `code` 302 到 callback（经 Vite 代理到 BFF）
+- `createServerClient` 读取 cookie 中 code_verifier，`exchangeCodeForSession(code)` 换取会话写 cookie
+- 完成后 302 回 `next`（前端首页），失败时携带 `auth_error` 参数
+- 前端 HomeView `onMounted` 调 `fetchMe()` 刷新登录态，并解析 `auth_error` 做 toast 提示
+- **已注册邮箱处理**：`signUp` 对已注册邮箱不报错不发邮件（返回混淆假 user，identities 为空），register 判别后返回 409；AuthModal 展示「该邮箱已被注册」+「去登录」+「重新发送验证邮件」
+- **注意**：`{redirectBase}/api/auth/callback` 需加入 Supabase Redirect URLs 白名单，否则验证跳转会被拒
 
 ## 4. 待实现功能
 
 ### 4.1 高优先级 — BFF API 实现
 
-- [ ] **POST `/api/auth/register`** — 调用 `supabase.auth.signUp()` + cookie 设置
-- [ ] **POST `/api/auth/login`** — 调用 `supabase.auth.signInWithPassword()` + cookie 设置
-- [ ] **POST `/api/auth/logout`** — 调用 `supabase.auth.signOut()` + cookie 清除
-- [ ] **GET `/api/auth/me`** — 返回当前登录用户信息（`supabase.auth.getUser()`）
+- [x] **POST `/api/auth/register`** — 调用 `supabase.auth.signUp()` + cookie 设置
+- [x] **POST `/api/auth/login`** — 调用 `supabase.auth.signInWithPassword()` + cookie 设置
+- [x] **POST `/api/auth/logout`** — 调用 `supabase.auth.signOut()` + cookie 清除
+- [x] **GET `/api/auth/me`** — 返回当前登录用户信息（`supabase.auth.getUser()`）
+- [x] **GET `/api/auth/callback`** — 邮箱验证 PKCE 回调（`exchangeCodeForSession` 换取会话写 cookie）
+- [x] **POST `/api/auth/resend-confirmation`** — 已注册未验证邮箱重发确认邮件（`resend({ type: 'signup' })`）
 - [ ] **GET `/api/rooms`** — 查询公开房间列表（`supabase.from('rooms').select()`）
 - [ ] **POST `/api/rooms`** — 创建联机房间（`supabase.from('rooms').insert()`）
 - [ ] **GET `/api/rooms/[id]`** — 获取房间详情 + 已落子列表
@@ -83,8 +106,8 @@ pnpm build
 
 ### 4.2 高优先级 — Vue 前端联机集成
 
-- [ ] **AuthStore** — 登录/注册/登出/会话管理（通过 fetch BFF API）
-- [ ] **登录/注册 UI** — 邮箱密码表单 + HomeView 登录入口
+- [x] **AuthStore** — 登录/注册/登出/会话管理（通过 fetch BFF API）
+- [x] **登录/注册 UI** — 邮箱密码表单 + HomeView 登录入口
 - [ ] **房间列表页** — fetch `/api/rooms` → 列表渲染 → 加入创建
 - [ ] **Realtime 落子同步** — 前端 Supabase 客户端订阅 `moves` 表变更 → 渲染对手落子
 - [ ] **联机 GameView 适配** — 当前玩家校验、对手落子等待、双停手终局
@@ -110,18 +133,23 @@ pnpm build
 ## 5. 组件开发规范
 
 ### 5.1 Vue 组件规范
+
 - 使用 `<script setup lang="ts">` 语法
 - Props / Emits 使用 TypeScript 泛型声明
 - 样式使用 Tailwind CSS 原子类
 - 组件目录：每个组件一个文件夹（含 `.vue` 文件）
 
 ### 5.2 弹窗组件模式
+
 所有弹窗遵循统一结构：
+
 ```vue
 <template>
   <!-- 遮罩层：点击空白处关闭 -->
-  <div class="fixed inset-0 z-40 flex items-center justify-center bg-black/40"
-       @click.self="emit('close')">
+  <div
+    class="fixed inset-0 z-40 flex items-center justify-center bg-black/40"
+    @click.self="emit('close')"
+  >
     <!-- 弹窗主体 -->
     <div class="bg-white rounded-xl shadow-2xl w-full max-w-md max-h-[90vh] flex flex-col">
       <!-- Header / Body / Footer 三段式结构 -->
@@ -131,18 +159,21 @@ pnpm build
 ```
 
 ### 5.3 状态管理规范
+
 - 游戏状态 → `useGameStore`（全局单例，封装 `GoGame` 实例）
 - UI 状态 → `useUIStore`（全局单例，弹窗/通知/选中等）
 - 业务逻辑 → `composables/` 组合函数（桥接 Store ⇔ View）
-- 联机状态 → `useAuthStore`（待实现，BFF API 调用封装）
+- 认证状态 → `useAuthStore`（登录/注册/登出/会话，通过 fetch BFF API）
 
 ### 5.4 命名约定
+
 - 组合函数：`use` 前缀（`useGame`、`useStorage`、`useKeyboard`）
 - Pinia Store：`use` 前缀 + `Store` 后缀
 - 事件处理：`handle` 前缀
 - Props/Emits：kebab-case（模板）/ camelCase（脚本）
 
 ### 5.5 BFF API Route 开发规范
+
 - 每个 API Route 导出对应的 HTTP 方法函数（`GET`/`POST`/`PUT`/`DELETE`）
 - 使用 `createServerClient()` 获取带 cookie 的 Supabase 客户端
 - 使用 `createAdminClient()` 执行需要 service_role 的特权操作
@@ -151,6 +182,7 @@ pnpm build
 - 敏感操作（如创建房间、落子）需先验证用户登录状态（`supabase.auth.getUser()`）
 
 ### 5.6 Supabase 调用规范（通过 BFF）
+
 - 前端不直接引入 `@supabase/supabase-js`，所有 Supabase 操作通过 `fetch('/api/...')` 代理
 - BFF 调用 `createServerClient()` 处理 cookie 认证
 - 需要绕过 RLS 的操作（如管理员查询所有用户）使用 `createAdminClient()`
@@ -201,34 +233,37 @@ Vite 通过 `resolve.alias` 直接引用各包源码目录，开发时无需预�
 
 ### 表结构总览
 
-| 表名 | 说明 | 主键/引用 | 核心字段 |
-|------|------|----------|----------|
-| `profiles` | 用户扩展信息 | `id → auth.users` | `username`, `avatar_url`, `rating(1200)` |
-| `rooms` | 对局房间 | `id UUID` | `host_id`, `guest_id`, `board_size(9/13/19)`, `status` |
-| `moves` | 落子记录 | `id UUID`, `room_id → rooms` | `player_id`, `color(black/white)`, `x/y`, `step`, `is_pass` |
-| `games` | 已结束对局 | `id UUID` | `black_id`, `white_id`, `winner_id`, `result`, `sgf_data`, `komi(6.5)` |
-| `ai_games` | AI 对局 | `id UUID` | `user_id`, `difficulty(1-4)`, `user_color`, `sgf_data` |
+| 表名       | 说明         | 主键/引用                    | 核心字段                                                               |
+| ---------- | ------------ | ---------------------------- | ---------------------------------------------------------------------- |
+| `profiles` | 用户扩展信息 | `id → auth.users`            | `username`, `avatar_url`, `rating(1200)`                               |
+| `rooms`    | 对局房间     | `id UUID`                    | `host_id`, `guest_id`, `board_size(9/13/19)`, `status`                 |
+| `moves`    | 落子记录     | `id UUID`, `room_id → rooms` | `player_id`, `color(black/white)`, `x/y`, `step`, `is_pass`            |
+| `games`    | 已结束对局   | `id UUID`                    | `black_id`, `white_id`, `winner_id`, `result`, `sgf_data`, `komi(6.5)` |
+| `ai_games` | AI 对局      | `id UUID`                    | `user_id`, `difficulty(1-4)`, `user_color`, `sgf_data`                 |
 
 ### RLS 安全矩阵
 
-| 表 | SELECT | INSERT | UPDATE | DELETE |
-|----|--------|--------|--------|--------|
-| `profiles` | 所有人 | — | 仅自己（`uid() = id`） | — |
-| `rooms` | `status='waiting'` → 公开；参与者可见 | `uid() = host_id` | `uid() = host_id OR guest_id` | 仅 `uid() = host_id` |
-| `moves` | 参与者（`is_room_participant`） | 参与者 + 落子人校验 | 禁止 | 禁止 |
-| `games` | `uid() = black_id OR white_id` | 参与者 | 禁止 | 禁止 |
-| `ai_games` | `uid() = user_id` | `uid() = user_id` | `uid() = user_id` | `uid() = user_id` |
+| 表         | SELECT                                | INSERT              | UPDATE                        | DELETE               |
+| ---------- | ------------------------------------- | ------------------- | ----------------------------- | -------------------- |
+| `profiles` | 所有人                                | —                   | 仅自己（`uid() = id`）        | —                    |
+| `rooms`    | `status='waiting'` → 公开；参与者可见 | `uid() = host_id`   | `uid() = host_id OR guest_id` | 仅 `uid() = host_id` |
+| `moves`    | 参与者（`is_room_participant`）       | 参与者 + 落子人校验 | 禁止                          | 禁止                 |
+| `games`    | `uid() = black_id OR white_id`        | 参与者              | 禁止                          | 禁止                 |
+| `ai_games` | `uid() = user_id`                     | `uid() = user_id`   | `uid() = user_id`             | `uid() = user_id`    |
 
 ### 自动触发器
+
 - `on_auth_user_created`：新用户注册 → `INSERT INTO profiles (id) VALUES (new.id)`
 - `updated_at`：所有表 `BEFORE UPDATE` 自动设置为 `now()`
 
 ### 约束
+
 - `board_size IN (9, 13, 19)`
 - `host_id <> guest_id`
 - `moves.x BETWEEN 0 AND 18`，`moves.y BETWEEN 0 AND 18`
 
 ### Realtime 发布
+
 - `moves` 表加入 `supabase_realtime` publication
 - BFF 可通过 Supabase 客户端订阅 `INSERT` 事件转发给前端，或前端 Supabase 客户端直接订阅
 
