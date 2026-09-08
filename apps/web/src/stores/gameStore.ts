@@ -1,11 +1,20 @@
 import { defineStore } from 'pinia';
 import { ref, computed } from 'vue';
-import { GoGame, BoardSize } from '@go-game/core';
-import type { GameState, PlaceResult } from '@go-game/core';
+import { GoGame, BoardSize, buildReplayState } from '@go-game/core';
+import type { GameState, PlaceResult, Move, ReplayBoardState } from '@go-game/core';
 
 export const useGameStore = defineStore('game', () => {
   const goGame = ref(new GoGame(BoardSize.Large));
   const gameState = computed<Readonly<GameState>>(() => goGame.value.getState());
+
+  // 复盘模式状态：非破坏式，仅快照历史落子并按步序号复原棋盘
+  const isReplayMode = ref(false);
+  const replayMoves = ref<Move[]>([]);
+  const replayIndex = ref(0);
+
+  const replayBoardState = computed<ReplayBoardState>(() =>
+    buildReplayState(goGame.value.getState().boardSize, replayMoves.value, replayIndex.value),
+  );
 
   function placeStone(x: number, y: number): PlaceResult {
     return goGame.value.placeStone(x, y);
@@ -24,6 +33,7 @@ export const useGameStore = defineStore('game', () => {
   }
 
   function reset(boardSize?: BoardSize): void {
+    exitReplay();
     if (boardSize !== undefined) {
       goGame.value.setBoardSize(boardSize);
     } else {
@@ -71,9 +81,48 @@ export const useGameStore = defineStore('game', () => {
     return goGame.value.calculateTerritory(deadStones);
   }
 
+  function startReplay(): void {
+    const state = goGame.value.getState();
+    // 快照当前落子历史（逐手深拷贝 capturedStones，避免与引擎内部数组共享引用）
+    replayMoves.value = state.moveHistory.map((m) => ({
+      ...m,
+      capturedStones: [...m.capturedStones],
+    }));
+    replayIndex.value = 0;
+    isReplayMode.value = true;
+  }
+
+  function exitReplay(): void {
+    isReplayMode.value = false;
+    replayMoves.value = [];
+    replayIndex.value = 0;
+  }
+
+  function setReplayStep(index: number): void {
+    const max = replayMoves.value.length;
+    replayIndex.value = Math.max(0, Math.min(max, index));
+  }
+
+  function replayStepForward(): void {
+    setReplayStep(replayIndex.value + 1);
+  }
+
+  function replayStepBack(): void {
+    setReplayStep(replayIndex.value - 1);
+  }
+
   return {
     goGame,
     gameState,
+    isReplayMode,
+    replayMoves,
+    replayIndex,
+    replayBoardState,
+    startReplay,
+    exitReplay,
+    setReplayStep,
+    replayStepForward,
+    replayStepBack,
     placeStone,
     undo,
     pass,

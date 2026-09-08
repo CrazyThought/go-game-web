@@ -105,6 +105,7 @@ function draw() {
   drawBackground(ctx);
   drawGrid(ctx);
   drawStarPoints(ctx);
+  drawCoordinates(ctx);
   drawStones(ctx);
   drawLastMove(ctx);
   drawDeadStoneMarkers(ctx);
@@ -144,6 +145,35 @@ function drawStarPoints(ctx: CanvasRenderingContext2D) {
     ctx.beginPath();
     ctx.arc(PADDING + sp.x * cs, PADDING + sp.y * cs, cs * 0.1, 0, Math.PI * 2);
     ctx.fill();
+  }
+}
+
+function drawCoordinates(ctx: CanvasRenderingContext2D) {
+  const n = props.boardSize as number;
+  const cs = cellSize.value;
+  const size = boardPixelSize.value;
+  // 字体随格子大小自适应，限制在 9~12px 之间
+  const fontSize = Math.max(9, Math.min(12, cs * 0.45));
+  ctx.fillStyle = '#5D4037';
+  ctx.font = `${fontSize}px sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  // 上/下边：列字母（A 起连续，不跳过 I）
+  const labelOffset = PADDING / 2;
+  for (let x = 0; x < n; x++) {
+    const letter = String.fromCharCode(65 + x);
+    const cx = PADDING + x * cs;
+    ctx.fillText(letter, cx, labelOffset);
+    ctx.fillText(letter, cx, size - labelOffset);
+  }
+
+  // 左/右边：行数字（底部为 1，向上递增）
+  for (let y = 0; y < n; y++) {
+    const num = String(n - y);
+    const cy = PADDING + y * cs;
+    ctx.fillText(num, labelOffset, cy);
+    ctx.fillText(num, size - labelOffset, cy);
   }
 }
 

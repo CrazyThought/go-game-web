@@ -71,7 +71,13 @@ async function handleResend() {
 </script>
 
 <template>
-  <BaseModal max-width="sm" body-class="p-6" @close="emit('close')">
+  <BaseModal
+    max-width="sm"
+    body-class="p-6"
+    overlay-close="double"
+    show-close-button
+    @close="emit('close')"
+  >
     <h2 class="text-lg font-bold text-gray-800 mb-4">
       {{ mode === 'login' ? '登录' : '注册' }}
     </h2>

@@ -110,12 +110,11 @@ async function handleLogout() {
             />
             <line x1="6" y1="20" x2="42" y2="20" stroke="currentColor" stroke-width="2.5" />
             <line x1="6" y1="28" x2="42" y2="28" stroke="currentColor" stroke-width="2.5" />
-            <circle cx="18" cy="22" r="3" fill="currentColor" />
-            <circle cx="32" cy="32" r="3" fill="currentColor" />
+            <circle cx="18" cy="20" r="3" fill="currentColor" />
+            <circle cx="32" cy="28" r="3" fill="currentColor" />
           </svg>
         </div>
         <h1 class="text-4xl font-bold text-stone-800 tracking-wide">围棋</h1>
-        <p class="mt-3 text-stone-500 text-lg">古老智慧的现代演绎</p>
       </div>
 
       <!-- Action buttons -->

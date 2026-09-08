@@ -10,9 +10,12 @@ export const useUIStore = defineStore('ui', () => {
   const showSimHistory = ref(false);
   const showNewGameConfirm = ref(false);
   const showExitConfirm = ref(false);
+  const showMobileControls = ref(false);
   const selectedBoardSize = ref(BoardSize.Large);
   const pendingBoardSize = ref<BoardSize | null>(null);
-  const toasts = ref<Array<{ id: number; message: string; type: 'success' | 'error' | 'warning' | 'info' }>>([]);
+  const toasts = ref<
+    Array<{ id: number; message: string; type: 'success' | 'error' | 'warning' | 'info' }>
+  >([]);
 
   let nextToastId = 0;
 
@@ -36,6 +39,7 @@ export const useUIStore = defineStore('ui', () => {
     showSimHistory,
     showNewGameConfirm,
     showExitConfirm,
+    showMobileControls,
     selectedBoardSize,
     pendingBoardSize,
     toasts,

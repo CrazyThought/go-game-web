@@ -62,7 +62,8 @@ go-game-monorepo/
 │   │   │   ├── composables/          # Vue 组合函数（业务逻辑桥接层）
 │   │   │   │   ├── useGame.ts        # 游戏操作（落子、悔棋、停手、模拟控制）
 │   │   │   │   ├── useKeyboard.ts    # 全局键盘快捷键
-│   │   │   │   └── useStorage.ts     # 存储/导入/导出操作
+│   │   │   │   ├── useStorage.ts     # 存储/导入/导出操作
+│   │   │   │   └── useReplay.ts      # 复盘自动播放控制（1 秒前进 1 手）
 │   │   │   └── assets/styles/        # 全局样式（Tailwind 基础层）
 │   │   ├── index.html
 │   │   ├── vite.config.ts            # 构建配置（resolve.alias 包映射，port 3000）
@@ -106,12 +107,14 @@ go-game-monorepo/
 │   │       ├── board.ts              # 棋盘算法（BFS 找连通组、气数计算、提子、星位）
 │   │       ├── territory.ts          # 中国数子法目数计算
 │   │       ├── sgf.ts                # SGF 格式解析 / 生成
+│   │       ├── replay.ts             # 复盘按步序号复原棋盘（含提子）
 │   │       └── types.ts              # 类型定义与枚举常量
 │   ├── ui/                           # 可复用 UI 组件库
 │   │   └── src/components/
 │   │       ├── GoBoard/              # Canvas 2D 棋盘渲染（DPR 适配 + 渐变棋子）
 │   │       ├── GameInfo/             # 对局信息面板（玩家/目数/提子/领地/步数）
 │   │       ├── GameControls/         # 操作按钮面板（新局/悔棋/停手/认输/模拟）
+│   │       ├── ReplayControls/       # 复盘控制条（进度条 + 后退/播放暂停/前进 + 退出）
 │   │       └── BoardSizeSelector/    # 棋盘大小选择器（9×9 / 13×13 / 19×19）
 │   ├── storage/                      # 本地持久化存储
 │   │   └── src/GameStorage.ts        # LocalForage 单例（GoGameDB → savedGames store）
@@ -344,11 +347,12 @@ defineStore('ui', () => {
 
 **GameView**（游戏主页面）：
 
-- **Top Bar**：← 返回首页 + BoardSizeSelector + 游戏状态标签（进行中/模拟中/已结束）
+- **Top Bar**：← 返回首页 + BoardSizeSelector + 游戏状态标签（进行中/模拟中/复盘中/已结束）
 - **GoBoard**：Canvas 2D 棋盘，支持落子、悬停预览（径向渐变 + 玩家颜色区分）、最后落子标记、模拟步数标签、死棋标记
 - **GameInfo**：当前玩家、目数统计、提子数、领地、步数
 - **游戏控制**（GameControls）：新局、悔棋、停一手、认输、保存棋局、导入棋局、导出（JSON/SGF）、模拟控制
 - **模拟历史**：紫色悬浮按钮（📜）→ 点击展开浮层面板（z-50），列出模拟步数
+- **复盘控制**（ReplayControls）：棋盘下方可拖动进度条 + 后退/播放暂停/前进图标按钮 + 步数显示 + 退出复盘，用于对已结束棋局逐手回放（播放每 1 秒前进 1 手）
 - **死棋标记**：双停手后出现，用户标记死棋 → 确认 → 弹出 GameOverModal
 - **Toast 通知**：右上角固定定位，success/error/warning/info 四种类型，3 秒自动消失
 

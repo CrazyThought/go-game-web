@@ -1,20 +1,26 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue';
 import { useRouter } from 'vue-router';
-import { GoBoard, GameInfo, BoardSizeSelector, GameControls } from '@go-game/ui';
+import { GoBoard, GameInfo, BoardSizeSelector, GameControls, ReplayControls } from '@go-game/ui';
 import { useGameStore } from '../stores/gameStore';
 import { useUIStore } from '../stores/uiStore';
 import { useGame } from '../composables/useGame';
 import { useStorage } from '../composables/useStorage';
 import { useKeyboard } from '../composables/useKeyboard';
+import { useMediaQuery } from '../composables/useMediaQuery';
+import { useReplay } from '../composables/useReplay';
 import type { Position } from '@go-game/core';
 import SaveGameModal from '../components/modals/SaveGameModal.vue';
 import LoadGameModal from '../components/modals/LoadGameModal.vue';
 import GameOverModal from '../components/modals/GameOverModal.vue';
 import NewGameConfirm from '../components/modals/NewGameConfirm.vue';
 import ExitConfirmModal from '../components/modals/ExitConfirmModal.vue';
+import MobileControlsSheet from '../components/game/MobileControlsSheet.vue';
 
 useKeyboard();
+
+// 移动端 H5 判定：视口宽度 < 1024px（与 Tailwind lg 断点一致）
+const isMobile = useMediaQuery('(max-width: 1023px)');
 
 const gameStore = useGameStore();
 const uiStore = useUIStore();
@@ -32,8 +38,20 @@ const {
   handleApplySimulation,
 } = useGame();
 const storage = useStorage();
+const { isAutoPlaying, togglePlayPause, stopAutoPlay } = useReplay();
 
 const deadStones = ref<Position[]>([]);
+
+// 复盘模式下棋盘显示按手序复原的局面，否则显示实时局面
+const displayBoard = computed(() =>
+  gameStore.isReplayMode ? gameStore.replayBoardState.board : gameStore.gameState.board,
+);
+
+const displayLastMove = computed(() => {
+  if (gameStore.isReplayMode) return gameStore.replayBoardState.lastMove;
+  const history = gameStore.gameState.moveHistory;
+  return history.length > 0 ? (history[history.length - 1]?.position ?? null) : null;
+});
 
 const simMoves = computed(() =>
   gameStore.gameState.simulationMoves
@@ -47,6 +65,37 @@ function handleExport(format: 'json' | 'sgf') {
   } else {
     storage.downloadSGF();
   }
+}
+
+// 移动端底部操作面板：以下操作触发后自动关闭抽屉
+function handleMobileNewGame() {
+  uiStore.showMobileControls = false;
+  handleNewGame();
+}
+
+function handleMobileResign() {
+  uiStore.showMobileControls = false;
+  handleResign();
+}
+
+function handleMobileSave() {
+  uiStore.showMobileControls = false;
+  uiStore.showSaveModal = true;
+}
+
+function handleMobileStartSimulation() {
+  uiStore.showMobileControls = false;
+  handleStartSimulation();
+}
+
+function handleMobileEndSimulation() {
+  uiStore.showMobileControls = false;
+  handleEndSimulation();
+}
+
+function handleMobileApplySimulation() {
+  uiStore.showMobileControls = false;
+  handleApplySimulation();
 }
 
 function handleMarkDeadStone(pos: Position) {
@@ -81,7 +130,12 @@ function handleNewGameAfterOver() {
 
 function handleReplayAfterOver() {
   uiStore.showGameOverModal = false;
-  gameStore.startSimulation();
+  gameStore.startReplay();
+}
+
+function exitReplay() {
+  stopAutoPlay();
+  gameStore.exitReplay();
 }
 
 function handleExitConfirm() {
@@ -112,20 +166,43 @@ function handleExitConfirm() {
           <span
             class="px-2 py-1 text-xs font-medium rounded"
             :class="{
+              'bg-violet-100 text-violet-700': gameStore.isReplayMode,
               'bg-green-100 text-green-700':
-                !gameStore.gameState.isGameOver && !gameStore.gameState.isSimulationMode,
-              'bg-red-100 text-red-700': gameStore.gameState.isGameOver,
-              'bg-blue-100 text-blue-700': gameStore.gameState.isSimulationMode,
+                !gameStore.isReplayMode &&
+                !gameStore.gameState.isGameOver &&
+                !gameStore.gameState.isSimulationMode,
+              'bg-red-100 text-red-700': !gameStore.isReplayMode && gameStore.gameState.isGameOver,
+              'bg-blue-100 text-blue-700':
+                !gameStore.isReplayMode && gameStore.gameState.isSimulationMode,
             }"
           >
             {{
-              gameStore.gameState.isGameOver
-                ? '已结束'
-                : gameStore.gameState.isSimulationMode
-                  ? '模拟中'
-                  : '进行中'
+              gameStore.isReplayMode
+                ? '复盘中'
+                : gameStore.gameState.isGameOver
+                  ? '已结束'
+                  : gameStore.gameState.isSimulationMode
+                    ? '模拟中'
+                    : '进行中'
             }}
           </span>
+          <button
+            v-if="isMobile && !gameStore.isReplayMode"
+            class="p-2 text-gray-600 transition-colors hover:text-gray-800"
+            aria-label="打开操作菜单"
+            @click="uiStore.showMobileControls = true"
+          >
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              class="h-6 w-6"
+              fill="none"
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+              stroke-width="2"
+            >
+              <path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h16M4 18h16" />
+            </svg>
+          </button>
         </div>
       </div>
     </header>
@@ -134,28 +211,37 @@ function handleExitConfirm() {
     <main class="flex-1 w-full p-4">
       <div class="flex flex-col lg:flex-row gap-4">
         <!-- Board -->
-        <div class="flex-1 min-w-0 flex justify-center">
+        <div class="flex-1 min-w-0 flex flex-col items-center gap-3">
           <GoBoard
             :board-size="gameStore.gameState.boardSize"
-            :board-state="gameStore.gameState.board"
-            :last-move="
-              gameStore.gameState.moveHistory.length > 0
-                ? (gameStore.gameState.moveHistory[gameStore.gameState.moveHistory.length - 1]
-                    ?.position ?? null)
-                : null
-            "
+            :board-state="displayBoard"
+            :last-move="displayLastMove"
             :simulation-moves="simMoves"
             :dead-stones="deadStones"
-            :disabled="gameStore.gameState.isGameOver && !uiStore.showDeadStoneMarker"
+            :disabled="
+              (gameStore.gameState.isGameOver && !uiStore.showDeadStoneMarker) ||
+              gameStore.isReplayMode
+            "
             :mark-mode="uiStore.showDeadStoneMarker"
             :current-player="gameStore.gameState.currentPlayer"
             @place-stone="handlePlaceStone"
             @mark-dead-stone="handleMarkDeadStone"
           />
+          <ReplayControls
+            v-if="gameStore.isReplayMode"
+            :current="gameStore.replayIndex"
+            :total="gameStore.replayMoves.length"
+            :is-playing="isAutoPlaying"
+            @step-change="gameStore.setReplayStep"
+            @back="gameStore.replayStepBack"
+            @forward="gameStore.replayStepForward"
+            @play-pause="togglePlayPause"
+            @exit="exitReplay"
+          />
         </div>
 
         <!-- Sidebar -->
-        <aside class="w-full lg:w-[260px] shrink-0 space-y-4">
+        <aside v-if="!gameStore.isReplayMode" class="w-full lg:w-[260px] shrink-0 space-y-4">
           <div class="relative">
             <GameInfo
               :territory="gameStore.gameState.territory"
@@ -215,12 +301,7 @@ function handleExitConfirm() {
           <div v-if="uiStore.showDeadStoneMarker" class="bg-white rounded-lg shadow p-4 space-y-2">
             <h3 class="font-bold text-gray-800">标记死棋</h3>
             <p class="text-xs text-gray-500">点击棋盘上的棋子标记为死棋</p>
-            <button
-              class="btn-danger"
-              @click="confirmDeadStones"
-            >
-              确认标记，计算终局目数
-            </button>
+            <button class="btn-danger" @click="confirmDeadStones">确认标记，计算终局目数</button>
             <button
               class="btn-secondary"
               @click="
@@ -233,6 +314,7 @@ function handleExitConfirm() {
           </div>
 
           <GameControls
+            v-if="!isMobile"
             :can-undo="gameStore.canUndo()"
             :is-playing="!gameStore.gameState.isGameOver"
             :is-simulation="gameStore.gameState.isSimulationMode"
@@ -253,7 +335,7 @@ function handleExitConfirm() {
     </main>
 
     <!-- Toast Notifications -->
-    <div class="fixed top-4 right-4 z-50 space-y-2">
+    <div class="fixed inset-x-0 top-16 z-50 flex flex-col items-center gap-2">
       <div
         v-for="toast in uiStore.toasts"
         :key="toast.id"
@@ -307,6 +389,25 @@ function handleExitConfirm() {
       v-if="uiStore.showExitConfirm"
       @close="uiStore.showExitConfirm = false"
       @confirm="handleExitConfirm"
+    />
+
+    <MobileControlsSheet
+      v-if="isMobile && !gameStore.isReplayMode"
+      :open="uiStore.showMobileControls"
+      :can-undo="gameStore.canUndo()"
+      :is-playing="!gameStore.gameState.isGameOver"
+      :is-simulation="gameStore.gameState.isSimulationMode"
+      :is-game-over="gameStore.gameState.isGameOver"
+      @close="uiStore.showMobileControls = false"
+      @new-game="handleMobileNewGame"
+      @undo="handleUndo"
+      @pass="handlePass"
+      @resign="handleMobileResign"
+      @save="handleMobileSave"
+      @export="handleExport"
+      @start-simulation="handleMobileStartSimulation"
+      @end-simulation="handleMobileEndSimulation"
+      @apply-simulation="handleMobileApplySimulation"
     />
   </div>
 </template>

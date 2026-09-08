@@ -56,6 +56,10 @@ pnpm build
 - [x] 模拟历史改为悬浮浮层（紫色按钮 + absolute 定位面板，z-50）
 - [x] SavedGamesModal 下拉菜单 position:fixed 防裁剪（z-[60]）
 - [x] 键盘快捷键（Ctrl+Z/S/N，Escape）
+- [x] BaseModal 新增 `overlayClose`（单击/双击/不关闭）与 `showCloseButton`（右上角 ×）能力；登录弹窗改为双击空白处关闭 + 右上角关闭按钮
+- [x] 移动端 H5 适配：`useMediaQuery` 视口检测（<1024px）；移动端隐藏侧栏操作按钮，顶部栏状态右侧新增汉堡按钮，点击从底部滑出操作面板（含关闭按钮 + 遮罩关闭）
+- [x] 棋盘四周坐标定位标注：上/下边标列字母（A 起连续、不跳过 I），左/右边标行数字（底部为 1、向上递增）
+- [x] 复盘模式：棋谱列表与终局弹窗对「已结束」棋局提供「复盘」入口，支持逐手回放（可拖动进度条 + 后退/播放暂停/前进图标按钮 + 退出复盘；播放每 1 秒前进 1 手）
 
 ### 3.2 BFF 服务端（Next.js 14）
 
@@ -141,22 +145,30 @@ pnpm build
 
 ### 5.2 弹窗组件模式
 
-所有弹窗遵循统一结构：
+所有弹窗统一使用 `BaseModal` 基座，支持以下可配置能力：
+
+- `overlayClose`：覆盖层关闭触发方式 `'single' | 'double' | 'none'`，默认 `'single'`（单击关闭）；`'double'` 需双击 overlay 才关闭，`'none'` 不响应关闭
+- `showCloseButton`：是否在右上角渲染关闭按钮（×），默认 `false`
+- `closeOnOverlay`：兼容旧布尔语义（`true`→single，`false`→none），未显式传 `overlayClose` 时回退使用
+- `maxWidth` / `bodyClass`：尺寸与内边距控制
 
 ```vue
 <template>
-  <!-- 遮罩层：点击空白处关闭 -->
+  <!-- 遮罩层：overlayClose 控制单击/双击/不关闭 -->
   <div
     class="fixed inset-0 z-40 flex items-center justify-center bg-black/40"
-    @click.self="emit('close')"
+    @click.self="handleOverlayClick"
+    @dblclick.self="handleOverlayDblClick"
   >
-    <!-- 弹窗主体 -->
-    <div class="bg-white rounded-xl shadow-2xl w-full max-w-md max-h-[90vh] flex flex-col">
+    <!-- 弹窗主体：showCloseButton 时右上角渲染 × 按钮 -->
+    <div class="bg-white rounded-xl shadow-2xl w-full max-w-md max-h-[90vh] flex flex-col relative">
       <!-- Header / Body / Footer 三段式结构 -->
     </div>
   </div>
 </template>
 ```
+
+> **登录弹窗（AuthModal）**：`overlay-close="double"` + `show-close-button`，即单击空白处不关闭、双击关闭、右上角提供 × 按钮；其余弹窗保持默认单击关闭。
 
 ### 5.3 状态管理规范
 
