@@ -2,36 +2,38 @@
 
 ## 1. 概述
 
-网页围棋（Go Game Monorepo）是一个基于 **Vue 3 + Next.js 14 (BFF) + TypeScript + Supabase** 的全栈围棋应用，采用 **pnpm Workspace Monorepo** 架构。项目实现完整围棋规则（落子、提子、打劫、中国数子法），支持本地 IndexedDB 持久化、棋局导入导出（JSON/SGF）、模拟复盘、Supabase 在线联机对战等功能。
+网页围棋（Go Game Monorepo）是一个基于 **Vue 3 + Hono (BFF) + TypeScript + Supabase** 的全栈围棋应用，采用 **pnpm Workspace Monorepo** 架构。项目实现完整围棋规则（落子、提子、打劫、中国数子法），支持本地 IndexedDB 持久化、棋局导入导出（JSON/SGF）、模拟复盘、Supabase 在线联机对战等功能。
 
 **三层架构**：
 
 ```
-Vue 3 前端 (apps/web)  →  Next.js BFF (apps/server)  →  Supabase (PostgreSQL + Auth + Realtime)
-     Vite dev server            Next.js API Routes              with RLS policies
-     :3000                       :3000                           (managed via Infisical)
+Vue 3 前端 (apps/web)  →  Hono BFF (apps/server)  →  Supabase (PostgreSQL + Auth + Realtime)
+     Vite dev server            Hono 路由                     with RLS policies
+     :3000 (代理 /api → 3001)   :3001                         (managed via Infisical)
 ```
 
 仓库名：`go_game_web`，Git 根目录为 `go-game-monorepo/`。
 
 ## 2. 技术栈
 
-| 技术                  | 版本  | 用途                                                            |
-| --------------------- | ----- | --------------------------------------------------------------- |
-| Vue 3                 | ^3.5  | 前端框架（Composition API + SFC）                               |
-| Vite (Rolldown)       | ^7.0  | 前端构建工具（Rolldown 引擎）                                   |
-| Next.js               | ^14.2 | BFF 服务端（API Routes + Supabase SSR）                         |
-| React                 | ^18.3 | Next.js 运行依赖（服务器端渲染辅助）                            |
-| TypeScript            | ^5.8  | 类型安全                                                        |
-| Pinia                 | ^2.3  | 前端状态管理                                                    |
-| Tailwind CSS          | ^3.4  | 原子化 CSS                                                      |
-| LocalForage           | ^1.10 | IndexedDB 封装（本地持久化）                                    |
-| Supabase              | —     | 后端即服务（PostgreSQL + Auth + Realtime）                      |
-| @supabase/ssr         | ^0.5  | Supabase SSR 客户端（服务端 cookie 读写）                       |
-| @supabase/supabase-js | ^2.49 | Supabase JS 客户端                                              |
-| Infisical SDK         | ^2.0  | 密钥管理（SUPABASE_URL / ANON_KEY / SERVICE_ROLE_KEY 动态注入） |
-| Vue Router            | ^4.5  | SPA 前端路由                                                    |
-| pnpm                  | ^9.0  | Workspace Monorepo 包管理                                       |
+| 技术                  | 版本  | 用途                                                                   |
+| --------------------- | ----- | ---------------------------------------------------------------------- |
+| Vue 3                 | ^3.5  | 前端框架（Composition API + SFC）                                      |
+| Vite (Rolldown)       | ^7.0  | 前端构建工具（Rolldown 引擎）                                          |
+| Hono                  | ^4.13 | BFF 服务端框架（API 路由 + 中间件）                                    |
+| @hono/node-server     | ^2.1  | 在 Node.js 运行时上托管 Hono 应用                                      |
+| dotenv                | ^17.4 | 加载 `apps/server/.env.local` 环境变量                                 |
+| tsx                   | ^4.23 | 开发期直接运行 TypeScript（`tsx watch` 热重载）                        |
+| TypeScript            | ^5.8  | 类型安全                                                               |
+| Pinia                 | ^2.3  | 前端状态管理                                                           |
+| Tailwind CSS          | ^3.4  | 原子化 CSS                                                             |
+| LocalForage           | ^1.10 | IndexedDB 封装（本地持久化）                                           |
+| Supabase              | —     | 后端即服务（PostgreSQL + Auth + Realtime）                             |
+| @supabase/ssr         | ^0.5  | Supabase SSR 客户端（服务端 cookie 读写）                              |
+| @supabase/supabase-js | ^2.49 | Supabase JS 客户端                                                     |
+| Infisical SDK         | ^2.0  | 密钥管理（SUPABASE_URL / PUBLISHABLE_KEY / SERVICE_ROLE_KEY 动态注入） |
+| Vue Router            | ^4.5  | SPA 前端路由                                                           |
+| pnpm                  | ^9.0  | Workspace Monorepo 包管理                                              |
 
 ## 3. Monorepo 目录结构
 
@@ -68,38 +70,24 @@ go-game-monorepo/
 │   │   ├── index.html
 │   │   ├── vite.config.ts            # 构建配置（resolve.alias 包映射，port 3000）
 │   │   └── tailwind.config.js
-│   └── server/                       # Next.js 14 BFF 服务端
+│   └── server/                       # Hono BFF 服务端
 │       ├── src/
-│       │   ├── app/
-│       │   │   ├── layout.tsx        # Next.js 根布局（html → body → children）
-│       │   │   ├── page.tsx          # 默认首页（Go Game BFF Server 占位）
-│       │   │   └── api/              # API Routes（所有接口返回 501 占位）
-│       │   │       ├── auth/
-│       │   │       │   ├── register/route.ts            # POST 注册（含 emailRedirectTo 邮箱验证 + 已注册判别 409）
-│       │   │       │   ├── login/route.ts               # POST 登录
-│       │   │       │   ├── logout/route.ts              # POST 登出
-│       │   │       │   ├── me/route.ts                  # GET 当前用户
-│       │   │       │   ├── callback/route.ts            # GET 邮箱验证回调（PKCE exchange → 302 回前端）
-│       │   │       │   └── resend-confirmation/route.ts # POST 重发注册确认邮件
-│       │   │       ├── rooms/
-│       │   │       │   ├── route.ts            # GET 列表 / POST 创建
-│       │   │       │   └── [id]/
-│       │   │       │       ├── route.ts        # GET 房间详情
-│       │   │       │       ├── join/route.ts   # POST 加入
-│       │   │       │       ├── leave/route.ts  # POST 离开
-│       │   │       │       └── moves/route.ts  # POST 落子
-│       │   │       └── ai/
-│       │   │           └── move/route.ts       # POST AI 落子
+│       │   ├── index.ts              # 进程入口：dotenv 加载 .env.local → @hono/node-server serve（PORT 默认 3001）
+│       │   ├── app.ts                # Hono 应用实例：logger + cors(/api/*) + onError 兜底 + 路由挂载
+│       │   ├── routes/
+│       │   │   ├── auth.ts           # 认证接口（register/login/logout/me/callback/resend-confirmation）
+│       │   │   ├── rooms.ts          # 房间接口（501 占位，待实现）
+│       │   │   └── ai.ts             # AI 接口（501 占位，待实现）
 │       │   └── lib/
 │       │       ├── infisical/index.ts  # Infisical SDK 封装（60s 缓存 secrets）
 │       │       └── supabase/
-│       │           ├── server.ts       # createServerClient（cookie 读写 + Infisical 密钥）
-│       │           ├── admin.ts        # createAdminClient（service_role 绕过 RLS）
-│       │           └── client.ts       # createBrowserClient（客户端组件）
-│       ├── .env.example               # 环境变量模板（INFISICAL_TOKEN / PROJECT_ID）
-│       ├── next.config.mjs            # CORS 配置（允许 localhost:3000）
-│       ├── package.json               # @go-game/server（port 3000）
-│       └── tsconfig.json              # Next.js TypeScript 配置
+│       │           ├── server.ts       # createClient(c: Context)（Cookie 读写 + Infisical 密钥）
+│       │           └── admin.ts        # createAdminClient()（service_role 绕过 RLS）
+│       ├── .env.example               # 环境变量模板（INFISICAL_* / PORT / WEB_ORIGIN）
+│       ├── eslint.config.mjs          # 独立 ESLint flat config（替代原 next lint）
+│       ├── tsconfig.json              # NodeNext，typecheck 用（noEmit）
+│       ├── tsconfig.build.json        # 构建用（outDir: dist）
+│       └── package.json               # @go-game/server（默认 port 3001）
 ├── packages/
 │   ├── core/                         # 围棋核心引擎（纯逻辑，无 UI 依赖）
 │   │   └── src/
@@ -187,20 +175,27 @@ territory: TerritoryResult   # 实时目数统计
 
 ### 4.2 BFF 服务层（apps/server）
 
-**架构设计**：Next.js 14 作为 BFF（Backend For Frontend），位于 Vue 前端和 Supabase 之间，负责：
+**架构设计**：Hono 作为 BFF（Backend For Frontend），运行在 `@hono/node-server` 之上，位于 Vue 前端和 Supabase 之间，负责：
 
 1. **密钥安全管理**：通过 Infisical SDK 动态获取 Supabase 密钥，避免客户端暴露 `service_role`
-2. **服务端认证**：使用 `@supabase/ssr` 的 `createServerClient` 在 API Route 中读写 cookie，完成用户会话管理
+2. **服务端认证**：使用 `@supabase/ssr` 的 `createServerClient` 在 Hono 路由中读写 cookie，完成用户会话管理
 3. **Admin 权限操作**：`createAdminClient` 使用 `service_role` key 执行需要绕过 RLS 的特权操作
 4. **API 代理**：前端通过 `fetch('/api/...')` 调用 BFF，BFF 再操作 Supabase，前端不直接持有 Supabase 密钥
 
-**Supabase 客户端三种模式**：
+**Cookie 会话适配**（迁移要点）：迁移到 Hono 后不再有 `cookies()` / `NextResponse`。[lib/supabase/server.ts](../apps/server/src/lib/supabase/server.ts) 暴露 `createClient(c: Context)`：
 
-| 客户端                         | 路径                                                                | 用途                                     | 密钥来源                                                     |
-| ------------------------------ | ------------------------------------------------------------------- | ---------------------------------------- | ------------------------------------------------------------ |
-| `server.ts→createClient()`     | [lib/supabase/server.ts](../apps/server/src/lib/supabase/server.ts) | API Route 中服务端操作（含 cookie 读写） | Infisical `SUPABASE_URL` + `SUPABASE_ANON_KEY`               |
-| `admin.ts→createAdminClient()` | [lib/supabase/admin.ts](../apps/server/src/lib/supabase/admin.ts)   | 绕过 RLS 的特权操作                      | Infisical `SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY`       |
-| `client.ts→createClient()`     | [lib/supabase/client.ts](../apps/server/src/lib/supabase/client.ts) | 客户端组件使用                           | `NEXT_PUBLIC_SUPABASE_URL` + `NEXT_PUBLIC_SUPABASE_ANON_KEY` |
+- 读取：用 `@supabase/ssr` 的 `parseCookieHeader(c.req.header('Cookie'))` 解析请求 Cookie
+- 写入：用 `serializeCookieHeader(...)` 生成 `Set-Cookie`，并以 `append: true` 追加写入响应头，避免 Supabase 会话 cookie 被分片（`.0` / `.1`）时相互覆盖
+- 路由调用方写法为 `const supabase = await createClient(c)`
+
+**Supabase 客户端两种模式**：
+
+| 客户端                         | 路径                                                                | 用途                               | 密钥来源                                               |
+| ------------------------------ | ------------------------------------------------------------------- | ---------------------------------- | ------------------------------------------------------ |
+| `server.ts→createClient(c)`    | [lib/supabase/server.ts](../apps/server/src/lib/supabase/server.ts) | 路由中服务端操作（含 cookie 读写） | Infisical `SUPABASE_URL` + `SUPABASE_PUBLISHABLE_KEY`  |
+| `admin.ts→createAdminClient()` | [lib/supabase/admin.ts](../apps/server/src/lib/supabase/admin.ts)   | 绕过 RLS 的特权操作                | Infisical `SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY` |
+
+> 说明：原浏览器端客户端 `lib/supabase/client.ts` 已随迁移删除——BFF 不再产出浏览器 bundle，前端也不直接持有 Supabase 密钥。若未来联机需要前端直连 Realtime 订阅，应在 `apps/web` 内新建 Vue 侧客户端。
 
 **Infisical 密钥管理**（[lib/infisical/index.ts](../apps/server/src/lib/infisical/index.ts)）：
 
@@ -209,13 +204,16 @@ territory: TerritoryResult   # 实时目数统计
 - 内置 Map 内存缓存，TTL 60 秒，避免每次请求都调用 Infisical API
 - 环境变量仅在 server 侧（`INFISICAL_*`），不暴露给浏览器
 
-**CORS 配置**（[next.config.mjs](../apps/server/next.config.mjs)）：
+**CORS 配置**（[src/app.ts](../apps/server/src/app.ts)）：
 
-- 允许 `http://localhost:3000`（Vite 前端）跨域调用
-- 允许 `Authorization` 和 `Content-Type` header
-- 支持 Credentials 传递（cookie 认证）
+- 由 Hono 内置 `cors` 中间件处理，仅作用于 `/api/*` 路径
+- 允许来源由 `WEB_ORIGIN` 决定（默认 `http://localhost:3000`，即 Vite 前端）
+- 允许 `Content-Type` / `Authorization` header，支持 `credentials: true`（cookie 认证）
+- 原 `next.config.mjs` 的 `headers()` CORS 方案已随迁移废弃
 
-**API Routes 结构**（auth 模块已实现，rooms / ai 待实现）：
+**API 路由结构**（Hono 子应用，auth 模块已实现，rooms / ai 待实现）：
+
+各模块拆分为独立 Hono 子应用（`routes/auth.ts` / `routes/rooms.ts` / `routes/ai.ts`），由 [app.ts](../apps/server/src/app.ts) 通过 `app.route('/api/auth', auth)` 等方式挂载；接口路径与状态码与迁移前完全一致。
 
 | 方法 | 路径                            | 说明                       | 状态      |
 | ---- | ------------------------------- | -------------------------- | --------- |
@@ -238,15 +236,15 @@ territory: TerritoryResult   # 实时目数统计
 ```
 [Vue 前端]  fetch('/api/auth/login', { email, password })
     ↓
-[Next.js BFF]  createServerClient() → supabase.auth.signInWithPassword()
+[Hono BFF]  createClient(c) → supabase.auth.signInWithPassword()
     ↓ (set auth cookie)
 [Vue 前端]  fetch('/api/rooms', { method: 'POST', body: { board_size } })
     ↓
-[Next.js BFF]  createServerClient() → supabase.from('rooms').insert()
+[Hono BFF]  createClient(c) → supabase.from('rooms').insert()
     ↓
 [Vue 前端]  fetch(`/api/rooms/${roomId}/moves`, { method: 'POST', body: { x, y } })
     ↓
-[Next.js BFF]  createServerClient() → supabase.from('moves').insert()
+[Hono BFF]  createClient(c) → supabase.from('moves').insert()
     ↓ (Supabase Realtime)
 [对手]  收到 INSERT 事件 → 棋盘更新
 ```
@@ -391,29 +389,33 @@ interface SavedGame {
 
 **数据库表结构**：
 
-| 序号 | 表名       | 说明         | 关键字段                                                          |
-| ---- | ---------- | ------------ | ----------------------------------------------------------------- |
-| 1    | `profiles` | 用户扩展信息 | `id → auth.users`, `username`, `avatar_url`, `rating(1200)`       |
-| 2    | `rooms`    | 对局房间     | `host_id`, `guest_id`, `board_size`, `status`                     |
-| 3    | `moves`    | 落子记录     | `room_id`, `player_id`, `color`, `x/y`, `step`, `is_pass`         |
-| 4    | `games`    | 已结束对局   | `black_id`, `white_id`, `winner_id`, `result`, `sgf_data`, `komi` |
-| 5    | `ai_games` | AI 对局      | `user_id`, `difficulty(1-4)`, `user_color`, `sgf_data`            |
+| 序号 | 表名          | 说明             | 关键字段                                                                                                                        |
+| ---- | ------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| 1    | `profiles`    | 用户扩展信息     | `id → auth.users`, `username`, `avatar_url`, `rating(1200)`                                                                     |
+| 2    | `rooms`       | 对局房间         | `host_id`, `guest_id`, `board_size`, `status`                                                                                   |
+| 3    | `moves`       | 落子记录         | `room_id`, `player_id`, `color`, `x/y`, `step`, `is_pass`                                                                       |
+| 4    | `games`       | 已结束联机对局   | `black_id`, `white_id`, `winner_id`, `result`, `sgf_data`, `game_data`, `komi`                                                  |
+| 5    | `saved_games` | 本地/AI 棋局快照 | `user_id`, `type(local/ai)`, `name`, `note`, `board_size`, `game_data`, `total_moves`, `difficulty`, `user_color`, `deleted_at` |
+
+> 注：原 `ai_games` 表已并入 `saved_games`（以 `type = 'ai'` 区分），不再单独建表。
 
 **RLS 策略规则**：
 
-| 表         | SELECT                    | INSERT           | UPDATE     | DELETE  |
-| ---------- | ------------------------- | ---------------- | ---------- | ------- |
-| `profiles` | 所有人                    | —                | 仅自己     | —       |
-| `rooms`    | waiting 公开 / 参与者可见 | 登录用户         | host/guest | 仅 host |
-| `moves`    | 对局参与者                | 参与者（落子人） | 禁止       | 禁止    |
-| `games`    | 黑/白方                   | 参与者           | 禁止       | 禁止    |
-| `ai_games` | 仅自己                    | 登录用户         | 仅自己     | 仅自己  |
+| 表            | SELECT                      | INSERT           | UPDATE     | DELETE  |
+| ------------- | --------------------------- | ---------------- | ---------- | ------- |
+| `profiles`    | 所有人                      | —                | 仅自己     | —       |
+| `rooms`       | waiting 公开 / 参与者可见   | 登录用户         | host/guest | 仅 host |
+| `moves`       | 对局参与者                  | 参与者（落子人） | 禁止       | 禁止    |
+| `games`       | 黑/白方                     | 参与者           | 禁止       | 禁止    |
+| `saved_games` | 仅自己（`uid() = user_id`） | 仅自己           | 仅自己     | 仅自己  |
 
 **额外配置**：
 
 - **自动触发器**：新用户注册 → 自动创建 `profiles` 记录；`updated_at` 自动维护
 - **Realtime**：`moves` 表已加入 `supabase_realtime` 发布，BFF 可通过 Supabase 客户端订阅落子事件
 - **工具函数**：`is_room_participant(room_id, user_id)` — 供 BFF 服务端判断房间归属
+- **软删除墓碑**：`saved_games` 删除仅标记 `deleted_at`，不物理删除，避免多端同步时已删数据被云端"复活"
+- **快照格式约定**：云端权威格式为 `game_data(jsonb)`（`GoGame.serialize()` 的 JSON 快照），`sgf_data` 仅作导出/分享，避免格式漂移
 - **约束检查**：棋盘大小限制 9/13/19，host ≠ guest，落子坐标 0-18
 
 ## 5. 组件通信模式
@@ -434,7 +436,7 @@ GameView.vue
 
 [联机相关（待实现）]
  Vue ↔ BFF API: fetch('/api/auth/...', ...) / fetch('/api/rooms/...', ...)
- BFF ↔ Supabase: createServerClient().from('rooms/moves/games').insert/select
+ BFF ↔ Supabase: createClient(c).from('rooms/moves/games').insert/select
 ```
 
 ## 6. 数据流
@@ -448,7 +450,7 @@ GameView.vue
 ### 6.2 联机对局（通过 BFF）
 
 ```
-用户交互 → Vue 组件 fetch() → BFF API Route → createServerClient() → Supabase
+用户交互 → Vue 组件 fetch() → BFF Hono 路由 → createClient(c) → Supabase
     ↓ (Supabase Realtime)
 对手 → Supabase 推送 → BFF/前端订阅 → 棋盘更新
 ```
@@ -456,7 +458,7 @@ GameView.vue
 - **单向数据流**：State → View → Action → State
 - **引擎与 UI 分离**：GoGame（纯逻辑） → gameStore（Pinia 桥接） → Vue 组件（响应式渲染）
 - **本地持久化**：gameStore.serialize() ↔ GameStorage（IndexedDB）
-- **云端持久化**：fetch BFF API → createServerClient() → Supabase（PostgreSQL）
+- **云端持久化**：fetch BFF API → createClient(c) → Supabase（PostgreSQL）
 - **Realtime**：Supabase Channel → INSERT on `moves` → 前端监听 → 渲染
 
 ## 7. GoBoard Canvas 渲染架构
@@ -489,13 +491,14 @@ GameView.vue
   ├── vue                 ^3.5             — 框架
   └── vue-router           ^4.5             — 路由
 
-@go-game/server (Next.js BFF, :3000)
+@go-game/server (Hono BFF, :3001)
   ├── @go-game/core       (workspace:*)     — 共享围棋类型
+  ├── hono                 ^4.13            — BFF 框架（路由 + 中间件）
+  ├── @hono/node-server    ^2.1             — Node.js 运行时适配
+  ├── dotenv               ^17.4            — 加载 .env.local
   ├── @supabase/ssr        ^0.5             — SSR 客户端（cookie）
   ├── @supabase/supabase-js ^2.49           — JS 客户端
-  ├── @infisical/sdk       ^2.0             — 密钥管理
-  ├── next                 ^14.2            — 框架
-  └── react                ^18.3            — Next.js 运行时
+  └── @infisical/sdk       ^2.0             — 密钥管理
 
 @go-game/ui
   └── @go-game/core       (workspace:*)     — 类型引用（import type）
@@ -536,9 +539,9 @@ Vite 通过 `resolve.alias` 直接引用各包源码目录，开发时无需预�
 
 ## 10. 端口配置
 
-| 服务              | 端口 | 说明                                 |
-| ----------------- | ---- | ------------------------------------ |
-| Vue 3 前端 (Vite) | 3000 | 开发服务器，HMR 热更新               |
-| Next.js BFF       | 3000 | API Routes，CORS 允许 localhost:3000 |
+| 服务              | 端口 | 说明                       |
+| ----------------- | ---- | -------------------------- |
+| Vue 3 前端 (Vite) | 3000 | 开发服务器，HMR 热更新     |
+| Hono BFF          | 3001 | API 路由，可由 `PORT` 覆盖 |
 
-> **注意**：当前前端和 BFF 都配置为 3000 端口，同时启动时会产生端口冲突。实际开发中应将其一改为不同端口（如 BFF 改为 3001），并同步更新 CORS 配置。
+> **说明**：前端 Vite 已配置 `/api` 代理到 `http://localhost:3001`，因此浏览器侧调用相对路径 `/api/...` 即可，无需感知 BFF 端口；同时 BFF 的 Hono `cors` 中间件允许来源 `WEB_ORIGIN`（默认 `http://localhost:3000`）。两个服务使用不同端口，不存在端口冲突。

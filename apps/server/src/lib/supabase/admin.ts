@@ -1,5 +1,5 @@
 import { createClient } from '@supabase/supabase-js';
-import { getSecret } from '@/lib/infisical';
+import { getSecret } from '../infisical/index.js';
 
 let adminClient: ReturnType<typeof createClient> | null = null;
 

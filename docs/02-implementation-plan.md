@@ -7,10 +7,10 @@
 pnpm install
 
 # 启动开发服务器
-pnpm dev        # Vite 前端 → http://localhost:3000（见端口注意事项）
+pnpm dev        # Vite 前端 → http://localhost:3000
 
 # 启动 BFF 服务器（单独终端）
-pnpm --filter @go-game/server dev   # → http://localhost:3000
+pnpm --filter @go-game/server dev   # → http://localhost:3001
 
 # 类型检查
 pnpm typecheck
@@ -19,19 +19,19 @@ pnpm typecheck
 pnpm build
 ```
 
-> **端口注意事项**：当前前端和 BFF 都配置为 3000 端口，同时启动会冲突。实际开发时需将 BFF 端口设置为 3001（修改 `apps/server/package.json` 中 `dev` 脚本的 `--port` 参数），并同步更新 `next.config.mjs` 的 CORS `Access-Control-Allow-Origin`。
+> **端口注意事项**：BFF 固定监听 3001（可由 `PORT` 环境变量覆盖），Vite 前端固定 3000，并在 `apps/web/vite.config.ts` 中已配置 `/api` 代理到 `http://localhost:3001`。两者端口不同，不存在冲突，也无需手工改端口或同步 CORS。
 
 ## 2. 项目模块划分
 
-| 模块     | 包名               | 职责                                                  | 状态                    |
-| -------- | ------------------ | ----------------------------------------------------- | ----------------------- |
-| 游戏引擎 | `@go-game/core`    | 围棋棋谱规则、状态机、SGF 解析                        | ✅ 已实现               |
-| UI 组件  | `@go-game/ui`      | 棋盘 Canvas 渲染、信息面板、控制按钮                  | ✅ 已实现               |
-| 本地存储 | `@go-game/storage` | IndexedDB（LocalForage）持久化                        | ✅ 已实现               |
-| BFF 服务 | `@go-game/server`  | Next.js API Routes，Infisical 密钥管理，Supabase 代理 | 🚧 框架就绪，接口待实现 |
-| AI 对战  | `@go-game/ai`      | AI 引擎接口                                           | 🔧 预留（空壳）         |
-| 网络对战 | `@go-game/network` | 联机通信层（Supabase Realtime 客户端）                | 🔧 预留                 |
-| Web 应用 | `@go-game/web`     | 页面路由、状态管理、组合函数、弹窗                    | ✅ 已实现               |
+| 模块     | 包名               | 职责                                             | 状态                    |
+| -------- | ------------------ | ------------------------------------------------ | ----------------------- |
+| 游戏引擎 | `@go-game/core`    | 围棋棋谱规则、状态机、SGF 解析                   | ✅ 已实现               |
+| UI 组件  | `@go-game/ui`      | 棋盘 Canvas 渲染、信息面板、控制按钮             | ✅ 已实现               |
+| 本地存储 | `@go-game/storage` | IndexedDB（LocalForage）持久化                   | ✅ 已实现               |
+| BFF 服务 | `@go-game/server`  | Hono API 网关，Infisical 密钥管理，Supabase 代理 | 🚧 框架就绪，接口待实现 |
+| AI 对战  | `@go-game/ai`      | AI 引擎接口                                      | 🔧 预留（空壳）         |
+| 网络对战 | `@go-game/network` | 联机通信层（Supabase Realtime 客户端）           | 🔧 预留                 |
+| Web 应用 | `@go-game/web`     | 页面路由、状态管理、组合函数、弹窗               | ✅ 已实现               |
 
 ## 3. 已实现功能清单
 
@@ -61,15 +61,19 @@ pnpm build
 - [x] 棋盘四周坐标定位标注：上/下边标列字母（A 起连续、不跳过 I），左/右边标行数字（底部为 1、向上递增）
 - [x] 复盘模式：棋谱列表与终局弹窗对「已结束」棋局提供「复盘」入口，支持逐手回放（可拖动进度条 + 后退/播放暂停/前进图标按钮 + 退出复盘；播放每 1 秒前进 1 手）
 
-### 3.2 BFF 服务端（Next.js 14）
+### 3.2 BFF 服务端（Hono）
 
-- [x] Next.js 14 项目框架搭建（App Router）
+- [x] Hono 项目框架搭建（`app.ts` 应用实例 + `@hono/node-server` 启动）
+- [x] 移除 Next.js / React，改由 `tsx watch`（开发）/ `tsc` + `node dist`（生产）驱动
 - [x] Infisical SDK 集成（密钥管理 + 60s 缓存）
-- [x] Supabase 客户端三层模式（server / admin / client）
-- [x] CORS 配置（允许 localhost:3000 跨域）
-- [x] API Routes 路由骨架搭好（auth / rooms / ai 三大模块）
+- [x] Supabase 客户端两种模式（server / admin）
+- [x] Cookie 会话适配（`createClient(c: Context)` 读写 Cookie，`Set-Cookie` 以 append 写入）
+- [x] CORS 中间件（Hono `cors`，仅 `/api/*`，来源由 `WEB_ORIGIN` 决定，默认 localhost:3000）
+- [x] Hono 路由骨架搭好（auth / rooms / ai 三大模块子应用）
 - [x] **auth 认证四接口**：register / login / logout / me（见 3.2.1）
 - [x] **邮箱验证回调**：`GET /api/auth/callback`（PKCE 会话换取，见 3.2.2）
+
+> 说明：迁移到 Hono 后已移除 `next`、`react`、`react-dom`、`eslint-config-next` 依赖，改用 `apps/server` 独立的 `eslint.config.mjs`（替代原 `next lint`）；BFF 不再产出浏览器 bundle，原浏览器端 Supabase 客户端 `lib/supabase/client.ts` 一并删除。
 
 #### 3.2.1 auth 认证接口（已实现）
 
@@ -84,7 +88,7 @@ pnpm build
 - 触发前提：Supabase 开启「Confirm email」
 - `register` 传入 `redirectBase`（前端 origin）→ BFF 构造 `emailRedirectTo = {redirectBase}/api/auth/callback?next={redirectBase}`
 - 邮件点击后 Supabase 带 `code` 302 到 callback（经 Vite 代理到 BFF）
-- `createServerClient` 读取 cookie 中 code_verifier，`exchangeCodeForSession(code)` 换取会话写 cookie
+- `createClient(c)` 读取 cookie 中 code_verifier，`exchangeCodeForSession(code)` 换取会话写 cookie
 - 完成后 302 回 `next`（前端首页），失败时携带 `auth_error` 参数
 - 前端 HomeView `onMounted` 调 `fetchMe()` 刷新登录态，并解析 `auth_error` 做 toast 提示
 - **已注册邮箱处理**：`signUp` 对已注册邮箱不报错不发邮件（返回混淆假 user，identities 为空），register 判别后返回 409；AuthModal 展示「该邮箱已被注册」+「去登录」+「重新发送验证邮件」
@@ -123,8 +127,8 @@ pnpm build
 - [ ] 用户个人信息页（profiles 读写）
 - [ ] 用户等级分（rating）显示与更新
 - [ ] 对局历史列表（games 表查询）
-- [ ] AI 对局历史列表（ai_games 表查询）
-- [ ] 端口冲突解决（BFF → 3001）
+- [ ] AI 对局历史列表（`saved_games` 表 `type='ai'` 查询）
+- [x] 端口冲突解决（BFF → 3001）
 
 ### 4.4 低优先级
 
@@ -184,21 +188,39 @@ pnpm build
 - 事件处理：`handle` 前缀
 - Props/Emits：kebab-case（模板）/ camelCase（脚本）
 
-### 5.5 BFF API Route 开发规范
+### 5.5 BFF Hono 路由开发规范
 
-- 每个 API Route 导出对应的 HTTP 方法函数（`GET`/`POST`/`PUT`/`DELETE`）
-- 使用 `createServerClient()` 获取带 cookie 的 Supabase 客户端
+- 每个模块拆分为独立 Hono 子应用（`routes/auth.ts` / `routes/rooms.ts` / `routes/ai.ts`），通过 `app.route('/api/<module>', subApp)` 挂载
+- 路由处理器使用 `app.post('/login', async (c) => { ... })` 形式，输出统一用 `return c.json(data, status)`
+- 使用 `const supabase = await createClient(c)` 获取带当前请求 cookie 的 Supabase 客户端（`createClient` 接收 Hono `Context`）
 - 使用 `createAdminClient()` 执行需要 service_role 的特权操作
-- API Route 返回标准 `NextResponse.json(data, { status })` 格式
-- 错误处理使用 try/catch，返回 `{ error: string }` + 对应 HTTP 状态码
+- 错误处理使用 try/catch，返回 `{ error: string }` + 对应 HTTP 状态码；未捕获异常由 `app.onError` 兜底为 500 JSON
 - 敏感操作（如创建房间、落子）需先验证用户登录状态（`supabase.auth.getUser()`）
+
+```typescript
+// apps/server/src/routes/auth.ts — Hono 路由示例
+import { Hono } from 'hono';
+import { createClient } from '../lib/supabase/server.js';
+
+const auth = new Hono();
+
+auth.post('/login', async (c) => {
+  const { email, password } = await c.req.json();
+  const supabase = await createClient(c);
+  const { data, error } = await supabase.auth.signInWithPassword({ email, password });
+  if (error) return c.json({ error: error.message }, 401);
+  return c.json({ user: data.user });
+});
+
+export default auth;
+```
 
 ### 5.6 Supabase 调用规范（通过 BFF）
 
 - 前端不直接引入 `@supabase/supabase-js`，所有 Supabase 操作通过 `fetch('/api/...')` 代理
-- BFF 调用 `createServerClient()` 处理 cookie 认证
+- BFF 调用 `createClient(c)` 处理 cookie 认证
 - 需要绕过 RLS 的操作（如管理员查询所有用户）使用 `createAdminClient()`
-- Realtime 订阅可由前端 Supabase 客户端直接处理（仅订阅，不写入）
+- Realtime 订阅（待实现）需在 `apps/web` 内新建 Vue 侧 Supabase 客户端直连（仅订阅，不写入）；BFF 侧不再保留浏览器客户端
 
 ## 6. TypeScript 类型约定
 
@@ -220,13 +242,14 @@ pnpm build
   ├── vue                 ^3.5
   └── vue-router           ^4.5
 
-@go-game/server (Next.js BFF, :3000)
+@go-game/server (Hono BFF, :3001)
   ├── @go-game/core       (workspace:*)     — 共享围棋类型
+  ├── hono                 ^4.13            — BFF 框架（路由 + 中间件）
+  ├── @hono/node-server    ^2.1             — Node.js 运行时适配
+  ├── dotenv               ^17.4            — 加载 .env.local
   ├── @supabase/ssr        ^0.5             — SSR 客户端（cookie）
   ├── @supabase/supabase-js ^2.49           — JS 客户端
-  ├── @infisical/sdk       ^2.0             — 密钥管理
-  ├── next                 ^14.2            — 框架
-  └── react                ^18.3            — Next.js 运行时
+  └── @infisical/sdk       ^2.0             — 密钥管理
 
 @go-game/ui
   └── @go-game/core       (workspace:*)     — 类型依赖
@@ -245,23 +268,23 @@ Vite 通过 `resolve.alias` 直接引用各包源码目录，开发时无需预�
 
 ### 表结构总览
 
-| 表名       | 说明         | 主键/引用                    | 核心字段                                                               |
-| ---------- | ------------ | ---------------------------- | ---------------------------------------------------------------------- |
-| `profiles` | 用户扩展信息 | `id → auth.users`            | `username`, `avatar_url`, `rating(1200)`                               |
-| `rooms`    | 对局房间     | `id UUID`                    | `host_id`, `guest_id`, `board_size(9/13/19)`, `status`                 |
-| `moves`    | 落子记录     | `id UUID`, `room_id → rooms` | `player_id`, `color(black/white)`, `x/y`, `step`, `is_pass`            |
-| `games`    | 已结束对局   | `id UUID`                    | `black_id`, `white_id`, `winner_id`, `result`, `sgf_data`, `komi(6.5)` |
-| `ai_games` | AI 对局      | `id UUID`                    | `user_id`, `difficulty(1-4)`, `user_color`, `sgf_data`                 |
+| 表名          | 说明             | 主键/引用                         | 核心字段                                                                                                                         |
+| ------------- | ---------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `profiles`    | 用户扩展信息     | `id → auth.users`                 | `username`, `avatar_url`, `rating(1200)`                                                                                         |
+| `rooms`       | 对局房间         | `id UUID`                         | `host_id`, `guest_id`, `board_size(9/13/19)`, `status`                                                                           |
+| `moves`       | 落子记录         | `id UUID`, `room_id → rooms`      | `player_id`, `color(black/white)`, `x/y`, `step`, `is_pass`                                                                      |
+| `games`       | 已结束联机对局   | `id UUID`                         | `black_id`, `white_id`, `winner_id`, `result`, `sgf_data`, `game_data`, `komi(6.5)`                                              |
+| `saved_games` | 本地/AI 棋局快照 | `id UUID`, `user_id → auth.users` | `type(local/ai)`, `name`, `note`, `board_size`, `game_data(jsonb)`, `total_moves`, `difficulty(1-4)`, `user_color`, `deleted_at` |
 
 ### RLS 安全矩阵
 
-| 表         | SELECT                                | INSERT              | UPDATE                        | DELETE               |
-| ---------- | ------------------------------------- | ------------------- | ----------------------------- | -------------------- |
-| `profiles` | 所有人                                | —                   | 仅自己（`uid() = id`）        | —                    |
-| `rooms`    | `status='waiting'` → 公开；参与者可见 | `uid() = host_id`   | `uid() = host_id OR guest_id` | 仅 `uid() = host_id` |
-| `moves`    | 参与者（`is_room_participant`）       | 参与者 + 落子人校验 | 禁止                          | 禁止                 |
-| `games`    | `uid() = black_id OR white_id`        | 参与者              | 禁止                          | 禁止                 |
-| `ai_games` | `uid() = user_id`                     | `uid() = user_id`   | `uid() = user_id`             | `uid() = user_id`    |
+| 表            | SELECT                                | INSERT               | UPDATE                        | DELETE               |
+| ------------- | ------------------------------------- | -------------------- | ----------------------------- | -------------------- |
+| `profiles`    | 所有人                                | —                    | 仅自己（`uid() = id`）        | —                    |
+| `rooms`       | `status='waiting'` → 公开；参与者可见 | `uid() = host_id`    | `uid() = host_id OR guest_id` | 仅 `uid() = host_id` |
+| `moves`       | 参与者（`is_room_participant`）       | 参与者 + 落子人校验  | 禁止                          | 禁止                 |
+| `games`       | `uid() = black_id OR white_id`        | 参与者               | 禁止                          | 禁止                 |
+| `saved_games` | 仅 `uid() = user_id`                  | 仅 `uid() = user_id` | 仅 `uid() = user_id`          | 仅 `uid() = user_id` |
 
 ### 自动触发器
 
@@ -273,17 +296,92 @@ Vite 通过 `resolve.alias` 直接引用各包源码目录，开发时无需预�
 - `board_size IN (9, 13, 19)`
 - `host_id <> guest_id`
 - `moves.x BETWEEN 0 AND 18`，`moves.y BETWEEN 0 AND 18`
+- `saved_games.type IN ('local', 'ai')`
+- `saved_games.difficulty BETWEEN 1 AND 4`（仅 `type = 'ai'` 使用）
+- `saved_games.user_color IN ('black', 'white')`（仅 `type = 'ai'` 使用）
 
 ### Realtime 发布
 
 - `moves` 表加入 `supabase_realtime` publication
 - BFF 可通过 Supabase 客户端订阅 `INSERT` 事件转发给前端，或前端 Supabase 客户端直接订阅
 
+### 建表 SQL（参考）
+
+> 本次变更核心：新增 `saved_games` 表（统一承载本地保存与 AI 棋局快照），并为 `games` 表补充 `game_data(jsonb)` 快照字段。
+
+```sql
+-- 通用 updated_at 触发器函数（若尚未存在）
+create or replace function public.set_updated_at()
+returns trigger language plpgsql as $$
+begin
+  new.updated_at = now();
+  return new;
+end;
+$$;
+
+-- 新增 saved_games 表（本地保存棋局 + AI 对局统一快照）
+create table if not exists public.saved_games (
+  id          uuid primary key,                       -- 客户端生成 UUID，与本地 IndexedDB 主键一致
+  user_id     uuid not null references auth.users(id) on delete cascade,
+  type        text not null default 'local' check (type in ('local', 'ai')),
+  name        text not null default '',
+  note        text not null default '',
+  board_size  smallint not null check (board_size in (9, 13, 19)),
+  game_data   jsonb not null,                          -- GoGame.serialize() 完整 JSON 快照（权威格式）
+  total_moves integer not null default 0,
+  difficulty  smallint check (difficulty between 1 and 4),          -- 仅 type = 'ai'
+  user_color  text check (user_color in ('black', 'white')),        -- 仅 type = 'ai'
+  deleted_at  timestamptz,                             -- 软删除墓碑（多端同步用）
+  created_at  timestamptz not null default now(),
+  updated_at  timestamptz not null default now()
+);
+
+-- 索引：按用户 + 未删除 + 更新时间，支撑列表查询与增量同步
+create index if not exists saved_games_user_sync_idx
+  on public.saved_games (user_id, deleted_at, updated_at desc);
+
+-- updated_at 自动维护
+drop trigger if exists saved_games_set_updated_at on public.saved_games;
+create trigger saved_games_set_updated_at
+  before update on public.saved_games
+  for each row execute function public.set_updated_at();
+
+-- RLS：仅数据所有者可读写
+alter table public.saved_games enable row level security;
+
+drop policy if exists "saved_games_select_own" on public.saved_games;
+create policy "saved_games_select_own"
+  on public.saved_games for select
+  using (auth.uid() = user_id);
+
+drop policy if exists "saved_games_insert_own" on public.saved_games;
+create policy "saved_games_insert_own"
+  on public.saved_games for insert
+  with check (auth.uid() = user_id);
+
+drop policy if exists "saved_games_update_own" on public.saved_games;
+create policy "saved_games_update_own"
+  on public.saved_games for update
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+
+drop policy if exists "saved_games_delete_own" on public.saved_games;
+create policy "saved_games_delete_own"
+  on public.saved_games for delete
+  using (auth.uid() = user_id);
+
+-- games 表补充 game_data(jsonb)（若已按旧文档建表）
+alter table public.games
+  add column if not exists game_data jsonb;
+```
+
 ## 9. 构建与部署
 
 - **前端开发**：`rolldown-vite` 直接解析 TypeScript/Vue 源文件，HMR 热更新
 - **前端生产构建**：`vite build` → `apps/web/dist/` 静态资源
 - **目标浏览器**：`baseline-widely-available`（现代浏览器）
-- **BFF 开发**：`next dev` → 热重载
-- **BFF 部署**：Vercel（推荐，原生 Next.js 支持）/ 自托管 Node.js 服务器
+- **BFF 开发**：`tsx watch src/index.ts` → 热重载（监听 3001）
+- **BFF 构建**：`tsc -p tsconfig.build.json` → `apps/server/dist/`
+- **BFF 生产启动**：`node dist/index.js`
+- **BFF 部署**：任意 Node.js 运行环境（不再依赖 Next.js 平台特性；`tsc` 只做编译不打包，`@infisical/sdk` 的原生二进制由 Node 运行时直接加载）
 - **前端部署**：Vercel / Netlify / Cloudflare Pages 等静态托管

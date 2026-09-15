@@ -6,9 +6,9 @@
 
 - Node.js >= 20.19
 - pnpm >= 9.0
-- Supabase 项目已配置（`supabase_url`、`anon_key`、`service_role_key`）
+- Supabase 项目已配置（`supabase_url`、`publishable_key`、`service_role_key`）
 - Infisical 项目已配置（`INFISICAL_TOKEN`、`INFISICAL_PROJECT_ID`）
-  - Infisical 中需存储三个密钥：`SUPABASE_URL`、`SUPABASE_ANON_KEY`、`SUPABASE_SERVICE_ROLE_KEY`
+  - Infisical 中需存储三个密钥：`SUPABASE_URL`、`SUPABASE_PUBLISHABLE_KEY`、`SUPABASE_SERVICE_ROLE_KEY`
 
 ### 1.2 初始化
 
@@ -20,13 +20,23 @@ pnpm install
 ### 1.3 BFF 环境变量
 
 ```env
-# apps/server/.env.local（不提交到 Git）
+# apps/server/.env.local（不提交到 Git，由 src/index.ts 中的 dotenv 加载）
+# Infisical 连接信息
 INFISICAL_TOKEN=your-infisical-service-token
 INFISICAL_PROJECT_ID=your-infisical-project-id
 
 # 可选：自托管 Infisical 时才需要
 # INFISICAL_SITE_URL=https://infisical.your-domain.com
+
+# BFF 监听端口（可选，默认 3001）
+# PORT=3001
+
+# 允许跨域的前端来源（可选，默认 http://localhost:3000）
+# WEB_ORIGIN=http://localhost:3000
 ```
+
+- `PORT`：BFF 监听端口，缺省为 `3001`；仅本地需要改端口时才配置。
+- `WEB_ORIGIN`：Hono `cors` 中间件允许的来源，缺省为 `http://localhost:3000`（Vite 前端）；前端地址变更时同步修改。
 
 ### 1.4 前端环境变量（联机功能时，暂不使用）
 
@@ -34,26 +44,24 @@ INFISICAL_PROJECT_ID=your-infisical-project-id
 # apps/web/.env（不提交到 Git）
 # 注意：通过 BFF 代理后，前端不再需要直接配置 Supabase 密钥
 # VITE_SUPABASE_URL=https://your-project.supabase.co
-# VITE_SUPABASE_ANON_KEY=your-anon-key
+# VITE_SUPABASE_PUBLISHABLE_KEY=your-publishable-key
 ```
 
 ## 2. 开发流程
 
 ### 2.1 同时启动前端和 BFF
 
-由于当前存在端口冲突（均为 3000），建议：
+BFF 固定监听 3001（可由 `PORT` 覆盖），Vite 前端固定 3000，并在 `apps/web/vite.config.ts` 中已配置 `/api` 代理到 `http://localhost:3001`，因此无需手工改端口或同步 CORS。
 
-**方式一：使用不同端口**
+**方式一：同时启动前端与 BFF**
 
 ```bash
-# 终端 1 — BFF（改为 3001）
-pnpm --filter @go-game/server dev --port 3001
+# 终端 1 — BFF（监听 3001）
+pnpm --filter @go-game/server dev
 
-# 终端 2 — 前端（使用 3000）
+# 终端 2 — 前端（使用 3000，/api 请求经 Vite 代理转发到 BFF）
 pnpm dev
 ```
-
-同时修改 `apps/server/next.config.mjs` 中 CORS 的 `Access-Control-Allow-Origin` 为 `http://localhost:3000`（已正确配置）。
 
 **方式二：仅开发前端（本地模式）**
 
@@ -86,31 +94,49 @@ pnpm dev
 - Store 内不包含 UI 渲染逻辑
 - 通过 composable 桥接 store 和组件
 
-#### 2.2.3 BFF API Route 开发规范
+#### 2.2.3 BFF Hono 路由开发规范
 
-- 所有 Supabase 数据库操作必须在 BFF API Route 中执行，前端通过 `fetch('/api/...')` 调用
-- API Route 中使用 `createServerClient()` 获取服务端 Supabase 客户端（含 cookie 认证）
+- 所有 Supabase 数据库操作必须在 BFF 中执行，前端通过 `fetch('/api/...')` 调用
+- 每个模块为一个 Hono 子应用（如 `src/routes/auth.ts`），由 `app.route('/api/auth', auth)` 挂载
+- 路由中通过 `createClient(c)` 获取带 cookie 认证的 Supabase 客户端（`c` 为 Hono `Context`）
 - 需要绕过 RLS 的操作使用 `createAdminClient()`（service_role）
-- API Route 函数签名：
+- 迁移后源码使用带 `.js` 扩展名的相对导入（如 `../lib/supabase/server.js`），不再使用 `@/` 别名
+- 路由写法：
 
   ```typescript
   // 使用 auth cookie 的普通请求
-  import { createClient } from '@/lib/supabase/server';
-  export async function POST(request: NextRequest) {
-    const supabase = await createClient();
+  import { Hono } from 'hono';
+  import { createClient } from '../lib/supabase/server.js';
+
+  const auth = new Hono();
+
+  auth.post('/login', async (c) => {
+    const supabase = await createClient(c);
     const {
       data: { user },
     } = await supabase.auth.getUser();
-    if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    if (!user) return c.json({ error: 'Unauthorized' }, 401);
     // ... 业务逻辑
-  }
+    return c.json({ user });
+  });
 
+  export default auth;
+  ```
+
+  ```typescript
   // 需要 service_role 的特权请求
-  import { createAdminClient } from '@/lib/supabase/admin';
-  export async function GET() {
+  import { Hono } from 'hono';
+  import { createAdminClient } from '../lib/supabase/admin.js';
+
+  const adminRoute = new Hono();
+
+  adminRoute.get('/some-admin-thing', async (c) => {
     const supabase = await createAdminClient();
     // ... 绕过 RLS 的操作
-  }
+    return c.json({ ok: true });
+  });
+
+  export default adminRoute;
   ```
 
 #### 2.2.4 Infisical 密钥使用规范
@@ -183,10 +209,10 @@ pnpm format
 ### 4.1 架构概览
 
 ```
-[Vue 前端] ←→ fetch('/api/*') ←→ [Next.js BFF] ←→ Supabase
-   (浏览器)          HTTP              (服务器)       PostgreSQL
-                    cookie 传递                         Auth
-                                     Infisical 密钥     Realtime
+[Vue 前端] ←→ fetch('/api/*') ←→ [Hono BFF] ←→ Supabase
+   (浏览器)          HTTP            (服务器)      PostgreSQL
+                    cookie 传递                      Auth
+                                     Infisical 密钥  Realtime
 ```
 
 **核心原则**：前端不直接持有 Supabase 密钥，所有数据库操作通过 BFF API 代理。
@@ -194,53 +220,91 @@ pnpm format
 ### 4.2 BFF 中创建 Supabase 客户端
 
 ```typescript
-// apps/server/src/lib/supabase/server.ts — 服务端客户端（API Route 使用）
-import { createServerClient } from '@supabase/ssr';
-import { cookies } from 'next/headers';
-import { getSecret } from '@/lib/infisical';
+// apps/server/src/lib/supabase/server.ts — 服务端客户端（Hono 路由使用）
+import type { Context } from 'hono';
+import { createServerClient, parseCookieHeader, serializeCookieHeader } from '@supabase/ssr';
+import type { CookieMethodsServer } from '@supabase/ssr';
+import { getSecret } from '../infisical/index.js';
 
-export async function createClient() {
-  const cookieStore = await cookies();
-  const [url, anonKey] = await Promise.all([
-    getSecret('SUPABASE_URL'),
-    getSecret('SUPABASE_ANON_KEY'),
-  ]);
-  return createServerClient(url, anonKey, {
-    cookies: {
-      getAll() {
-        return cookieStore.getAll();
-      },
-      setAll(cookiesToSet) {
-        for (const { name, value, options } of cookiesToSet) {
-          cookieStore.set(name, value, options);
-        }
-      },
-    },
-  });
+let _url: string | null = null;
+let _publishableKey: string | null = null;
+
+/** 读取并缓存 Supabase 连接配置（URL + publishable key），避免每次请求都访问 Infisical */
+async function getSupabaseConfig() {
+  if (!_url || !_publishableKey) {
+    [_url, _publishableKey] = await Promise.all([
+      getSecret('SUPABASE_URL'),
+      getSecret('SUPABASE_PUBLISHABLE_KEY'),
+    ]);
+  }
+  return { url: _url, publishableKey: _publishableKey };
 }
 
+/**
+ * 创建绑定当前请求的 Supabase 服务端客户端。
+ * @param c Hono 请求上下文，用于读取请求 Cookie 与写回 Set-Cookie
+ */
+export async function createClient(c: Context) {
+  const { url, publishableKey } = await getSupabaseConfig();
+
+  // 显式标注为 CookieMethodsServer：createServerClient 存在 deprecated 重载，
+  // 不标注会导致 setAll 参数被推断为 any（TS7006）
+  const cookies: CookieMethodsServer = {
+    getAll() {
+      return parseCookieHeader(c.req.header('Cookie') ?? '');
+    },
+    setAll(cookiesToSet) {
+      for (const { name, value, options } of cookiesToSet) {
+        // append: true 保证多条 Set-Cookie 同时存在（主会话 cookie 与分片 cookie 并存）
+        c.header('Set-Cookie', serializeCookieHeader(name, value, options), {
+          append: true,
+        });
+      }
+    },
+  };
+
+  return createServerClient(url, publishableKey, { cookies });
+}
+```
+
+```typescript
 // apps/server/src/lib/supabase/admin.ts — Admin 客户端（绕过 RLS）
+import { createClient } from '@supabase/supabase-js';
+import { getSecret } from '../infisical/index.js';
+
+let adminClient: ReturnType<typeof createClient> | null = null;
+
 export async function createAdminClient() {
+  if (adminClient) return adminClient;
+
   const [url, serviceRoleKey] = await Promise.all([
     getSecret('SUPABASE_URL'),
     getSecret('SUPABASE_SERVICE_ROLE_KEY'),
   ]);
-  return createClient(url, serviceRoleKey, {
-    auth: { autoRefreshToken: false, persistSession: false },
+
+  adminClient = createClient(url, serviceRoleKey, {
+    auth: {
+      autoRefreshToken: false,
+      persistSession: false,
+    },
   });
+
+  return adminClient;
 }
 ```
 
-### 4.3 认证 API 示例（登录）
+### 4.3 认证接口示例（登录）
 
 ```typescript
-// apps/server/src/app/api/auth/login/route.ts
-import { NextRequest, NextResponse } from 'next/server';
-import { createClient } from '@/lib/supabase/server';
+// apps/server/src/routes/auth.ts
+import { Hono } from 'hono';
+import { createClient } from '../lib/supabase/server.js';
 
-export async function POST(request: NextRequest) {
-  const { email, password } = await request.json();
-  const supabase = await createClient();
+const auth = new Hono();
+
+auth.post('/login', async (c) => {
+  const { email, password } = await c.req.json();
+  const supabase = await createClient(c);
 
   const { data, error } = await supabase.auth.signInWithPassword({
     email,
@@ -248,11 +312,13 @@ export async function POST(request: NextRequest) {
   });
 
   if (error) {
-    return NextResponse.json({ error: error.message }, { status: 401 });
+    return c.json({ error: error.message }, 401);
   }
 
-  return NextResponse.json({ user: data.user });
-}
+  return c.json({ user: data.user });
+});
+
+export default auth;
 ```
 
 ### 4.4 联机对战数据流示例
@@ -266,24 +332,26 @@ const res = await fetch('/api/rooms', {
   body: JSON.stringify({ board_size: 19 }),
 });
 
-// 2. BFF API Route
-export async function POST(request: NextRequest) {
-  const supabase = await createClient();
+// 2. BFF Hono 路由（apps/server/src/routes/rooms.ts）
+const rooms = new Hono();
+
+rooms.post('/', async (c) => {
+  const supabase = await createClient(c);
   const {
     data: { user },
   } = await supabase.auth.getUser();
-  if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  if (!user) return c.json({ error: 'Unauthorized' }, 401);
 
-  const { board_size } = await request.json();
+  const { board_size } = await c.req.json();
   const { data, error } = await supabase
     .from('rooms')
     .insert({ host_id: user.id, board_size, status: 'waiting' })
     .select()
     .single();
 
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-  return NextResponse.json({ room: data });
-}
+  if (error) return c.json({ error: error.message }, 500);
+  return c.json({ room: data });
+});
 
 // 3. 前端落子
 await fetch(`/api/rooms/${roomId}/moves`, {
@@ -292,7 +360,7 @@ await fetch(`/api/rooms/${roomId}/moves`, {
   body: JSON.stringify({ x: 3, y: 15 }),
 });
 
-// 4. Realtime 订阅（前端可直连 Supabase 仅用于接收）
+// 4. Realtime 订阅（待实现：需在 apps/web 内新建 Vue 侧 Supabase 客户端，仅用于接收）
 const channel = supabaseClient
   .channel(`room-${roomId}`)
   .on(
@@ -347,16 +415,16 @@ onUnmounted(() => {
 - **根因**：`drawHoverPreview` 使用平涂 fill，白方 `#fff` 在 burlywood 背景几乎不可见
 - **修复**：改用 `createRadialGradient` 径向渐变（与 `drawStones` 相同绘制方式）
 
-### 5.6 BFF API 401 未授权
+### 5.6 BFF 401 未授权
 
 - 检查是否在 `fetch()` 中设置了 `credentials: 'include'`
-- 检查 BFF CORS 是否允许 credentials
-- 检查 `createServerClient()` 是否正确读取了 auth cookie
+- 检查 BFF 的 Hono `cors` 中间件是否配置了 `credentials: true`
+- 检查 `createClient(c)` 是否正确读取了 auth cookie（`parseCookieHeader` 解析请求 Cookie 头）
 
 ### 5.7 Infisical 密钥获取失败
 
 - 确认 `INFISICAL_TOKEN` 和 `INFISICAL_PROJECT_ID` 已正确配置在 `.env.local`
-- 确认 Infisical 项目中 `SUPABASE_URL` / `SUPABASE_ANON_KEY` / `SUPABASE_SERVICE_ROLE_KEY` 三个密钥已创建
+- 确认 Infisical 项目中 `SUPABASE_URL` / `SUPABASE_PUBLISHABLE_KEY` / `SUPABASE_SERVICE_ROLE_KEY` 三个密钥已创建
 - 确认密钥所在的 environment（dev/prod）与 `NODE_ENV` 匹配
 
 ### 5.8 Supabase RLS 拒绝问题
@@ -373,14 +441,17 @@ onUnmounted(() => {
 - 确认 RLS SELECT 策略允许该用户读取
 - 确认 `room_id` filter 正确匹配
 
-### 5.10 端口冲突（前端 + BFF 均为 3000）
+### 5.10 端口约定与冲突排查
 
-- 修改 `apps/server/package.json` 中 `"dev": "next dev --port 3001"`
-- 同步更新 `apps/server/next.config.mjs` 中 CORS `Access-Control-Allow-Origin` 为 `http://localhost:3000`
+- 端口约定：前端 Vite 固定 3000，BFF 固定 3001（可由 `PORT` 覆盖）
+- 前端已配置 `/api` 代理到 `http://localhost:3001`（见 `apps/web/vite.config.ts`），无需手工改端口
+- BFF 允许来源由 `WEB_ORIGIN` 控制（默认 `http://localhost:3000`），前端地址变更时同步修改
+- 两个服务端口不同，原「前端与 BFF 均为 3000 导致冲突」的问题已解决
 
-### 5.11 API route 报 500：Infisical SDK 原生二进制打包失败
+### 5.11 API 路由报 500：Infisical SDK 原生二进制打包失败（历史问题，迁移后已消除）
 
-- **现象**：BFF 终端报 `Module parse failed: Unexpected character`，指向 `@infisical/sdk-*/infisical.*.node`，`POST /api/auth/*` 返回 500
+- **现象（历史）**：BFF 终端报 `Module parse failed: Unexpected character`，指向 `@infisical/sdk-*/infisical.*.node`，`POST /api/auth/*` 返回 500
 - **根因**：`@infisical/sdk` 是 NAPI-RS 原生绑定（Rust 编译的 `.node` 二进制），Next.js 用 webpack 编译 API route 时无法解析 `.node` 文件
-- **修复**：在 `apps/server/next.config.mjs` 中通过 `webpack` 配置将 `@infisical/sdk` 标记为服务端 `externals`，交给 Node 运行时原生加载（不参与 webpack 打包）
-- **注意**：该 SDK 依赖原生二进制，部署到不同平台（如 Linux/Vercel）时需确认对应平台的 optional 二进制可用；长期可考虑改用 Infisical REST API 替代原生 SDK
+- **原方案**：在 `apps/server/next.config.mjs` 中通过 webpack 配置将 `@infisical/sdk` 标记为服务端 `externals`，交给 Node 运行时原生加载
+- **现状**：迁移到 Hono 后不再经过打包器（开发用 `tsx` 直接运行源码，生产用 `tsc` 只做编译、不打包），`@infisical/sdk` 的 `.node` 文件由 Node 运行时直接加载，该问题自然消失，**现无需任何 `externals` 配置**
+- **注意**：该 SDK 依赖原生二进制，部署到不同平台时需确认对应平台的 optional 二进制可用；长期可考虑改用 Infisical REST API 替代原生 SDK

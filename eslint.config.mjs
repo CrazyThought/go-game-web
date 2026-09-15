@@ -8,7 +8,7 @@ import eslintConfigPrettier from 'eslint-config-prettier';
 import globals from 'globals';
 
 export default tseslint.config(
-  // 1) 全局忽略：依赖、构建产物、以及独立走 next lint 的 server
+  // 1) 全局忽略：依赖、构建产物、以及使用独立 flat config 的 server
   {
     ignores: [
       '**/node_modules/**',

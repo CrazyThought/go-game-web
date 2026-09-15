@@ -4,28 +4,30 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "next dev --port 3001",
-    "build": "next build",
-    "start": "next start",
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -p tsconfig.build.json",
+    "start": "node dist/index.js",
     "typecheck": "tsc --noEmit",
-    "lint": "next lint",
-    "clean": "rm -rf .next"
+    "lint": "eslint .",
+    "clean": "rm -rf dist"
   },
   "dependencies": {
     "@go-game/core": "workspace:*",
+    "@hono/node-server": "^2.1.1",
     "@infisical/sdk": "^2.0.0",
     "@supabase/ssr": "^0.5.0",
     "@supabase/supabase-js": "^2.49.0",
-    "next": "^14.2.0",
-    "react": "^18.3.0",
-    "react-dom": "^18.3.0"
+    "dotenv": "^17.4.2",
+    "hono": "^4.13.7"
   },
   "devDependencies": {
+    "@eslint/js": "^9.39.5",
     "@types/node": "^20.0.0",
-    "@types/react": "^18.3.0",
-    "@types/react-dom": "^18.3.0",
-    "eslint": "^8",
-    "eslint-config-next": "^14.2.0",
-    "typescript": "^5.8.0"
+    "eslint": "^9.39.5",
+    "eslint-config-prettier": "^10.1.8",
+    "globals": "^16.5.0",
+    "tsx": "^4.23.13",
+    "typescript": "^5.8.0",
+    "typescript-eslint": "^8.69.0"
   }
 }
