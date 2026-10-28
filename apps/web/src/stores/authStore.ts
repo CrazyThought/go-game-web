@@ -34,6 +34,8 @@ export const useAuthStore = defineStore('auth', () => {
       const data = await request<{ user: AuthUser }>('/api/auth/me');
       user.value = data.user;
     } catch {
+      // 未登录（401）与上游不可达（502）此处都按未登录处理：BFF 不可达时
+      // 无法判定会话有效性，保持保守的「未登录」态，避免误显示为已登录
       user.value = null;
     }
   }
