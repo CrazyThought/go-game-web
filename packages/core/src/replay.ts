@@ -1,6 +1,6 @@
-import { StoneColor } from './types';
-import type { BoardSize, Move, Position } from './types';
-import { createEmptyBoard, opponentColor } from './board';
+import { StoneColor } from './types.js';
+import type { BoardSize, Move, Position } from './types.js';
+import { createEmptyBoard, opponentColor } from './board.js';
 
 /**
  * 复盘模式下某一步的棋盘快照状态

@@ -1,14 +1,38 @@
-import type { Move, BoardSize } from '@go-game/core';
+/**
+ * @go-game/network —— 联机基础层（BFF WebSocket 客户端）
+ *
+ * 本模块将前端与后端 for frontend（BFF）之间的实时通信抽象为 INetworkService。
+ * WebSocketNetworkService 通过同域 WebSocket（开发环境经 Vite 代理转发到 BFF）收发消息，
+ * 对外只暴露「语义事件」，隐藏底层 wire 消息格式的重连、ping/pong 等细节。
+ * 当前 Task 6-8 阶段仅覆盖落子 / 停手 / 认输通道；聊天与倒计时为预留分支。
+ */
+import { StoneColor, BoardSize } from '@go-game/core';
+import type { Move } from '@go-game/core';
 
+/**
+ * 服务端 → 客户端推送的语义事件枚举。
+ * 值为稳定字符串，供 on/off 订阅及上层分发使用。
+ */
 export enum NetworkEventType {
-  PlayerJoined = 'player_joined',
-  PlayerLeft = 'player_left',
+  /** 落子事件（或远端落子被同步） */
   MoveMade = 'move_made',
+  /** 房间快照到达（首次建连与断线重连补拉均会触发，负载为 RoomSnapshot） */
+  SnapshotReceived = 'snapshot_received',
+  /** 有玩家加入房间 */
+  PlayerJoined = 'player_joined',
+  /** 有玩家离开房间 */
+  PlayerLeft = 'player_left',
+  /** 对局开始 */
   GameStarted = 'game_started',
+  /** 对局结束 */
   GameEnded = 'game_ended',
+  /** 聊天消息（本轮预留） */
   ChatMessage = 'chat_message',
+  /** 倒计时 tick（本轮预留） */
+  ClockTick = 'clock_tick',
 }
 
+/** 登录用户（联机身份，最小字段集合） */
 export interface User {
   id: string;
   email: string;
@@ -16,108 +40,324 @@ export interface User {
   avatar?: string;
 }
 
+/** 房间信息 */
 export interface Room {
   id: string;
   name: string;
   host: User;
   guest?: User;
   boardSize: BoardSize;
+  /** 房主执子颜色：黑棋或白棋 */
+  hostColor: 'black' | 'white';
   status: 'waiting' | 'playing' | 'finished';
   createdAt: string;
 }
 
+/**
+ * 连接成功后的房间快照：房间元数据 + 历史落子 + 我的执子颜色 + 当前状态。
+ * 由服务端在连接建立时的首帧（snapshot）返回。
+ */
+export interface RoomSnapshot {
+  room: Room;
+  moves: Move[];
+  myColor: StoneColor;
+  status: Room['status'];
+}
+
+/** MoveMade 事件负载：坐标 / 颜色 / 全局步序号 */
+export interface MoveMadePayload {
+  x: number;
+  y: number;
+  color: StoneColor;
+  step: number;
+  /** 是否为停手：服务端停手也走 move_client（x/y 为 0 占位），据此区分落子与停手 */
+  isPass?: boolean;
+}
+
 export type NetworkEventHandler<T = unknown> = (data: T) => void;
 
+/**
+ * 联机服务统一接口。实现方负责：
+ * connection 建立与握手、sendMove/sendPass/sendResign 的动作上报，
+ * 以及服务端语义事件的订阅分发。
+ */
 export interface INetworkService {
-  initialize(): Promise<void>;
-  destroy(): void;
-  signIn(email: string, password: string): Promise<User>;
-  signUp(email: string, password: string, username: string): Promise<User>;
-  signOut(): Promise<void>;
-  getCurrentUser(): User | null;
-  onAuthStateChange(callback: (user: User | null) => void): void;
-  createRoom(name: string, boardSize: BoardSize): Promise<Room>;
-  joinRoom(roomId: string): Promise<Room>;
-  leaveRoom(roomId: string): Promise<void>;
-  getAvailableRooms(): Promise<Room[]>;
-  sendMove(roomId: string, move: Move): Promise<void>;
-  sendResign(roomId: string): Promise<void>;
-  sendPass(roomId: string): Promise<void>;
-  sendChatMessage(roomId: string, message: string): Promise<void>;
+  /** 连接房间，lastStep 表示本地已消费的最大步序号（用于断线续传），返回房间快照 */
+  connect(roomId: string, lastStep?: number): Promise<RoomSnapshot>;
+  /** 断开连接并停止自动重连 */
+  disconnect(): void;
+  /** 上报落子 */
+  sendMove(x: number, y: number): Promise<void>;
+  /** 上报停手 */
+  sendPass(): Promise<void>;
+  /** 上报认输 */
+  sendResign(): Promise<void>;
+  /** 发送聊天消息（本轮预留：不发送） */
+  sendChat(message: string): void;
+  /** 订阅语义事件 */
   on<T>(event: NetworkEventType, handler: NetworkEventHandler<T>): void;
+  /** 取消订阅语义事件 */
   off<T>(event: NetworkEventType, handler: NetworkEventHandler<T>): void;
 }
 
+/** 自动重连最大次数 */
+const MAX_RECONNECT_ATTEMPTS = 5;
+/** 指数退避基础延时（ms）：delay = BASE * 2 ^ attempts */
+const RECONNECT_BASE_DELAY = 500;
+
+/**
+ * 基于浏览器 WebSocket 的联机实现。
+ * 连接 URL 与页面同源：`/api/rooms/:roomId/ws?lastStep=`，
+ * 开发环境下由 Vite 代理（ws: true）转发到 BFF，生产环境直接同域。
+ */
+export class WebSocketNetworkService implements INetworkService {
+  private socket: WebSocket | null = null;
+  private roomId = '';
+  /** 已消费（含 snapshot 历史）的最大步序号，用于断线重连时请求增量续传 */
+  private lastStep = 0;
+  /** 是否允许自动重连；disconnect() 后置 false 以彻底停止 */
+  private shouldReconnect = false;
+  private reconnectAttempts = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private eventHandlers = new Map<string, Set<NetworkEventHandler>>();
+  /** connect() 尚未 resolve 时的挂起回调，用于在 snapshot 首帧到达时完成握手 */
+  private pendingConnect: {
+    resolve: (snapshot: RoomSnapshot) => void;
+    reject: (error: Error) => void;
+  } | null = null;
+
+  connect(roomId: string, lastStep = 0): Promise<RoomSnapshot> {
+    this.roomId = roomId;
+    this.lastStep = lastStep;
+    this.shouldReconnect = true;
+    this.reconnectAttempts = 0;
+    this.clearReconnectTimer();
+    this.closeSocket();
+
+    return new Promise<RoomSnapshot>((resolve, reject) => {
+      this.pendingConnect = { resolve, reject };
+      this.openSocket();
+    });
+  }
+
+  disconnect(): void {
+    this.shouldReconnect = false;
+    this.clearReconnectTimer();
+    this.pendingConnect?.reject(new Error('已主动断开连接'));
+    this.pendingConnect = null;
+    this.closeSocket();
+  }
+
+  async sendMove(x: number, y: number): Promise<void> {
+    await this.postAction('move', { x, y });
+  }
+
+  async sendPass(): Promise<void> {
+    await this.postAction('pass');
+  }
+
+  async sendResign(): Promise<void> {
+    await this.postAction('resign');
+  }
+
+  /**
+   * 向 BFF 上报落子/停手/认输。
+   * 按服务端合同动作上报走 REST（POST /api/rooms/:id/moves，含规则裁决），
+   * WebSocket 仅承担服务端 → 客户端的推送，因此这里直接 fetch 而非 socket.send。
+   */
+  private async postAction(
+    action: 'move' | 'pass' | 'resign',
+    pos?: { x: number; y: number },
+  ): Promise<void> {
+    const res = await fetch(`/api/rooms/${this.roomId}/moves`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(action === 'move' ? { action, x: pos!.x, y: pos!.y } : { action }),
+    });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(body.error || `请求失败(${res.status})`);
+    }
+  }
+
+  sendChat(_message: string): void {
+    // 本轮预留：聊天通道尚未接入服务端，暂不发送
+  }
+
+  on<T>(event: NetworkEventType, handler: NetworkEventHandler<T>): void {
+    if (!this.eventHandlers.has(event)) {
+      this.eventHandlers.set(event, new Set());
+    }
+    this.eventHandlers.get(event)!.add(handler as NetworkEventHandler);
+  }
+
+  off<T>(event: NetworkEventType, handler: NetworkEventHandler<T>): void {
+    this.eventHandlers.get(event)?.delete(handler as NetworkEventHandler);
+  }
+
+  /** 建立（或重建）WebSocket 连接并绑定消息 / 关闭回调 */
+  private openSocket(): void {
+    this.closeSocket();
+    const protocol = location.protocol === 'https:' ? 'wss' : 'ws';
+    const url = `${protocol}://${location.host}/api/rooms/${this.roomId}/ws?lastStep=${this.lastStep}`;
+
+    const socket = new WebSocket(url);
+    this.socket = socket;
+    socket.onmessage = (event: MessageEvent) => this.handleMessage(event);
+    socket.onclose = () => this.handleClose();
+    socket.onerror = () => {
+      // 连接错误后最终会触发 onclose，重连逻辑统一放在 handleClose 中处理
+    };
+  }
+
+  /** 关闭当前 socket，并解除事件回调避免触发重连逻辑 */
+  private closeSocket(): void {
+    const socket = this.socket;
+    if (!socket) return;
+    socket.onmessage = null;
+    socket.onclose = null;
+    socket.onerror = null;
+    this.socket = null;
+    try {
+      socket.close();
+    } catch {
+      // 忽略重复关闭等异常
+    }
+  }
+
+  /** 处理服务端推送的 wire 消息，转换为语义事件分发 */
+  private handleMessage(event: MessageEvent): void {
+    let data: Record<string, unknown>;
+    try {
+      data = JSON.parse(String(event.data));
+    } catch {
+      return;
+    }
+    if (!data || typeof data !== 'object') return;
+
+    const rawType = data.type ?? data.action;
+    const type = typeof rawType === 'string' ? rawType : String(rawType ?? '');
+    switch (type) {
+      case 'snapshot': {
+        const snapshot = data as unknown as RoomSnapshot;
+        // 同步历史落子的最大步序号，作为后续重连 / 续传的依据
+        const maxStep = snapshot.moves.reduce((max, move) => Math.max(max, move.step), 0);
+        this.lastStep = Math.max(this.lastStep, maxStep);
+        // 首次建连：resolve connect() 的挂起 Promise；重连：pendingConnect 为空仅走事件分发，
+        // 由上层按 SnapshotReceived 统一重放增量（保证断线期间的落子不丢失）
+        if (this.pendingConnect) {
+          this.pendingConnect.resolve(snapshot);
+          this.pendingConnect = null;
+        }
+        this.emit<RoomSnapshot>(NetworkEventType.SnapshotReceived, snapshot);
+        break;
+      }
+      case 'move_client': {
+        const x = typeof data.x === 'number' ? data.x : 0;
+        const y = typeof data.y === 'number' ? data.y : 0;
+        const step = typeof data.step === 'number' ? data.step : 0;
+        const color = data.color === StoneColor.White ? StoneColor.White : StoneColor.Black;
+        const isPass = data.isPass === true;
+        this.lastStep = Math.max(this.lastStep, step);
+        this.emit<MoveMadePayload>(NetworkEventType.MoveMade, { x, y, color, step, isPass });
+        break;
+      }
+      case 'player_joined':
+        this.emit(NetworkEventType.PlayerJoined, data);
+        break;
+      case 'player_left':
+        this.emit(NetworkEventType.PlayerLeft, data);
+        break;
+      case 'game_started':
+        this.emit(NetworkEventType.GameStarted, data);
+        break;
+      // 服务端（apps/server/src/routes/rooms.ts）实际广播的终局消息类型为 game_end，
+      // 此处同时兼容历史消息名 game_ended，避免终局消息落入 default 被丢弃
+      case 'game_end':
+      case 'game_ended':
+        this.emit(NetworkEventType.GameEnded, data);
+        break;
+      case 'ping':
+        this.socket?.send(JSON.stringify({ type: 'pong' }));
+        break;
+      case 'chat':
+      case 'clock':
+        // 本轮预留：聊天与倒计时事件后续接入
+        break;
+      default:
+        break;
+    }
+  }
+
+  /** 指数退避自动重连，携带当前 lastStep 请求增量续传 */
+  private handleClose(): void {
+    this.socket = null;
+    if (!this.shouldReconnect) return;
+    if (this.reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+      // 重连次数耗尽，通知调用方连接建立失败，避免 connect() 悬而未决
+      this.pendingConnect?.reject(new Error('连接失败：重连次数已达上限'));
+      this.pendingConnect = null;
+      return;
+    }
+
+    const delay = RECONNECT_BASE_DELAY * 2 ** this.reconnectAttempts;
+    this.reconnectAttempts++;
+    this.reconnectTimer = setTimeout(() => {
+      this.openSocket();
+    }, delay);
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  /** 将语义事件分发给订阅的 handler */
+  private emit<T>(event: NetworkEventType, data: T): void {
+    const handlers = this.eventHandlers.get(event);
+    if (!handlers) return;
+    for (const handler of handlers) {
+      (handler as NetworkEventHandler<T>)(data);
+    }
+  }
+}
+
+/**
+ * 内存版联机服务（供演示 / 单测），与 WebSocketNetworkService 保持同一接口。
+ * 不产生真实网络交互，connect 直接返回一份静态房间快照。
+ */
 export class MockNetworkService implements INetworkService {
-  private rooms = new Map<string, Room>();
-  private currentUser: User | null = null;
   private eventHandlers = new Map<string, Set<NetworkEventHandler>>();
 
-  async initialize(): Promise<void> {}
+  async connect(roomId: string, _lastStep = 0): Promise<RoomSnapshot> {
+    const room: Room = {
+      id: roomId,
+      name: '本地测试房间',
+      host: { id: 'mock-host', email: 'host@example.com', username: 'host' },
+      boardSize: BoardSize.Small,
+      hostColor: 'black',
+      status: 'playing',
+      createdAt: new Date().toISOString(),
+    };
+    return { room, moves: [], myColor: StoneColor.Black, status: 'playing' };
+  }
 
-  destroy(): void {
-    this.rooms.clear();
+  disconnect(): void {
     this.eventHandlers.clear();
   }
 
-  async signIn(email: string, _password: string): Promise<User> {
-    this.currentUser = { id: 'mock-1', email, username: email.split('@')[0] };
-    return this.currentUser;
+  async sendMove(_x: number, _y: number): Promise<void> {}
+
+  async sendPass(): Promise<void> {}
+
+  async sendResign(): Promise<void> {}
+
+  sendChat(_message: string): void {
+    // 本轮预留：内存版同样不发送
   }
-
-  async signUp(email: string, _password: string, username: string): Promise<User> {
-    this.currentUser = { id: 'mock-1', email, username };
-    return this.currentUser;
-  }
-
-  async signOut(): Promise<void> {
-    this.currentUser = null;
-  }
-
-  getCurrentUser(): User | null {
-    return this.currentUser;
-  }
-
-  onAuthStateChange(callback: (user: User | null) => void): void {
-    callback(this.currentUser);
-  }
-
-  async createRoom(name: string, boardSize: BoardSize): Promise<Room> {
-    const room: Room = {
-      id: crypto.randomUUID(),
-      name,
-      host: this.currentUser!,
-      boardSize,
-      status: 'waiting',
-      createdAt: new Date().toISOString(),
-    };
-    this.rooms.set(room.id, room);
-    return room;
-  }
-
-  async joinRoom(roomId: string): Promise<Room> {
-    const room = this.rooms.get(roomId);
-    if (!room) throw new Error('Room not found');
-    room.guest = this.currentUser!;
-    room.status = 'playing';
-    return room;
-  }
-
-  async leaveRoom(roomId: string): Promise<void> {
-    this.rooms.delete(roomId);
-  }
-
-  async getAvailableRooms(): Promise<Room[]> {
-    return Array.from(this.rooms.values()).filter((r) => r.status === 'waiting');
-  }
-
-  async sendMove(_roomId: string, _move: Move): Promise<void> {}
-
-  async sendResign(_roomId: string): Promise<void> {}
-
-  async sendPass(_roomId: string): Promise<void> {}
-
-  async sendChatMessage(_roomId: string, _message: string): Promise<void> {}
 
   on<T>(event: NetworkEventType, handler: NetworkEventHandler<T>): void {
     if (!this.eventHandlers.has(event)) {

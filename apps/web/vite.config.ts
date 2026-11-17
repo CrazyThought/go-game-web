@@ -9,6 +9,7 @@ export default defineConfig({
       '@go-game/core': resolve(__dirname, '../../packages/core/src'),
       '@go-game/ui': resolve(__dirname, '../../packages/ui/src'),
       '@go-game/storage': resolve(__dirname, '../../packages/storage/src'),
+      '@go-game/network': resolve(__dirname, '../../packages/network/src'),
     },
   },
   build: {
@@ -20,6 +21,7 @@ export default defineConfig({
       '/api': {
         target: 'http://localhost:3001',
         changeOrigin: true,
+        ws: true,
       },
     },
   },

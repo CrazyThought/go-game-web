@@ -7,12 +7,48 @@ export interface AuthUser {
   email: string;
 }
 
+/**
+ * 认证请求错误。
+ * 统一承载 BFF 返回的错误信息：message 为可直接展示给用户的中文文案，
+ * code 为业务错误码（如 EMAIL_ALREADY_REGISTERED），status 为 HTTP 状态码。
+ */
+export class AuthRequestError extends Error {
+  /** 业务错误码（如邮箱已注册），可能不存在 */
+  readonly code?: string;
+  /** HTTP 状态码（如 409/429/502），可能不存在 */
+  readonly status?: number;
+
+  constructor(message: string, options: { code?: string; status?: number } = {}) {
+    super(message);
+    this.name = 'AuthRequestError';
+    this.code = options.code;
+    this.status = options.status;
+  }
+}
+
+// 按 HTTP 状态码生成中文兜底文案：避免把服务端英文原文直接暴露给用户
+function fallbackErrorMessage(status: number): string {
+  if (status === 429) return '操作过于频繁，请稍后重试';
+  // 5xx（含 502 认证服务不可用）统一按服务不可用提示
+  if (status >= 500) return '认证服务暂时不可用，请稍后重试';
+  return '操作失败，请稍后重试';
+}
+
+// 将非 2xx 响应转换为 AuthRequestError：优先使用响应体的中文 error，否则按状态码兜底
+function toAuthRequestError(status: number, body: unknown): AuthRequestError {
+  const data = (body ?? {}) as { error?: string; code?: string };
+  return new AuthRequestError(data.error || fallbackErrorMessage(status), {
+    code: data.code,
+    status,
+  });
+}
+
 export const useAuthStore = defineStore('auth', () => {
   const user = ref<AuthUser | null>(null);
   const loading = ref(false);
   const isAuthenticated = computed(() => user.value !== null);
 
-  // 统一请求封装：携带 cookie、解析 JSON、非 2xx 抛错
+  // 统一请求封装：携带 cookie、解析 JSON、非 2xx 抛 AuthRequestError
   async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     const res = await fetch(path, {
       ...options,
@@ -24,7 +60,7 @@ export const useAuthStore = defineStore('auth', () => {
     });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error((body as { error?: string }).error || `请求失败(${res.status})`);
+      throw toAuthRequestError(res.status, body);
     }
     return body as T;
   }
@@ -67,14 +103,20 @@ export const useAuthStore = defineStore('auth', () => {
         body: JSON.stringify({ email, password, redirectBase }),
       });
       const body = await res.json().catch(() => ({}));
-      // 已注册邮箱：返回 409，需提示用户改用登录或重发验证邮件
-      if (res.status === 409) {
+      const data = body as {
+        error?: string;
+        code?: string;
+        user?: AuthUser;
+        requiresEmailConfirmation?: boolean;
+      };
+      // 已注册邮箱：BFF 返回 409 或业务码 EMAIL_ALREADY_REGISTERED，
+      // 需提示用户改用登录或重发验证邮件（两种判断都保留以兼容不同版本的 BFF）
+      if (res.status === 409 || data.code === 'EMAIL_ALREADY_REGISTERED') {
         return { emailAlreadyRegistered: true };
       }
       if (!res.ok) {
-        throw new Error((body as { error?: string }).error || `请求失败(${res.status})`);
+        throw toAuthRequestError(res.status, body);
       }
-      const data = body as { user?: AuthUser; requiresEmailConfirmation?: boolean };
       if (data.user) user.value = data.user;
       return { requiresEmailConfirmation: data.requiresEmailConfirmation };
     } finally {
@@ -92,7 +134,7 @@ export const useAuthStore = defineStore('auth', () => {
     });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error((body as { error?: string }).error || `请求失败(${res.status})`);
+      throw toAuthRequestError(res.status, body);
     }
   }
 

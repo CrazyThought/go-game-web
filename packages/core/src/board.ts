@@ -1,5 +1,5 @@
-import { StoneColor } from './types';
-import type { Position, BoardSize } from './types';
+import { StoneColor } from './types.js';
+import type { Position, BoardSize } from './types.js';
 
 export function createEmptyBoard(size: number): StoneColor[][] {
   return Array.from({ length: size }, () => Array.from({ length: size }, () => StoneColor.Empty));

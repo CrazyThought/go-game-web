@@ -64,6 +64,9 @@ importers:
       hono:
         specifier: ^4.13.7
         version: 4.13.7
+      ws:
+        specifier: ^8.22.1
+        version: 8.22.1
     devDependencies:
       '@eslint/js':
         specifier: ^9.39.5
@@ -71,6 +74,9 @@ importers:
       '@types/node':
         specifier: ^20.0.0
         version: 20.19.43
+      '@types/ws':
+        specifier: ^8.18.0
+        version: 8.18.2
       eslint:
         specifier: ^9.39.5
         version: 9.39.5(jiti@1.21.7)
@@ -95,6 +101,9 @@ importers:
       '@go-game/core':
         specifier: workspace:*
         version: link:../../packages/core
+      '@go-game/network':
+        specifier: workspace:*
+        version: link:../../packages/network
       '@go-game/storage':
         specifier: workspace:*
         version: link:../../packages/storage
@@ -1228,6 +1237,12 @@ packages:
     resolution:
       {
         integrity: sha512-6oYBAi5ikg4Pl+kGsoYtawUMBT2zZMCvPNF7pVLnHZfd1zf38DRiWn/gT01RYCdUqkv7Fhr+C9ot4/tb+2sVvA==,
+      }
+
+  '@types/ws@8.18.2':
+    resolution:
+      {
+        integrity: sha512-67MQl+fpWKVTT1NYdnmo3U4sc/xPo/zQBncVnI74qmQa0z/b+1g6iYqNmGCPbxO+zz2aklb08a0oHfegiVd0/w==,
       }
 
   '@typescript-eslint/eslint-plugin@8.69.0':
@@ -3385,6 +3400,21 @@ packages:
       }
     engines: { node: '>=18' }
 
+  ws@8.22.1:
+    resolution:
+      {
+        integrity: sha512-oyL6OPYme/CmiFvNuGzeoxCJ4nOrZE2O1FwM9MWM1AsGri6nLXB2pg+lNA8aLeXMSav0J6eIVS1j6vUPzUtK9g==,
+      }
+    engines: { node: '>=10.0.0' }
+    peerDependencies:
+      bufferutil: ^4.0.1
+      utf-8-validate: '>=5.0.2'
+    peerDependenciesMeta:
+      bufferutil:
+        optional: true
+      utf-8-validate:
+        optional: true
+
   xml-name-validator@5.0.0:
     resolution:
       {
@@ -3858,6 +3888,10 @@ snapshots:
   '@types/node@20.19.43':
     dependencies:
       undici-types: 6.21.0
+
+  '@types/ws@8.18.2':
+    dependencies:
+      '@types/node': 20.19.43
 
   '@typescript-eslint/eslint-plugin@8.69.0(@typescript-eslint/parser@8.69.0(eslint@9.39.5(jiti@1.21.7))(typescript@5.9.3))(eslint@9.39.5(jiti@1.21.7))(typescript@5.9.3)':
     dependencies:
@@ -5193,6 +5227,8 @@ snapshots:
       ansi-styles: 6.2.3
       string-width: 7.2.0
       strip-ansi: 7.2.0
+
+  ws@8.22.1: {}
 
   xml-name-validator@5.0.0: {}
 

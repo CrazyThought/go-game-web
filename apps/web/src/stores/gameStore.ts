@@ -1,11 +1,29 @@
 import { defineStore } from 'pinia';
 import { ref, computed } from 'vue';
-import { GoGame, BoardSize, buildReplayState } from '@go-game/core';
+import { GoGame, BoardSize, StoneColor, buildReplayState } from '@go-game/core';
 import type { GameState, PlaceResult, Move, ReplayBoardState } from '@go-game/core';
 
 export const useGameStore = defineStore('game', () => {
   const goGame = ref(new GoGame(BoardSize.Large));
   const gameState = computed<Readonly<GameState>>(() => goGame.value.getState());
+
+  // 联机模式状态：playMode 区分单机/人机/联机；联机下用 myColor 标记本方执子颜色
+  const playMode = ref<'single' | 'ai' | 'online'>('single');
+  const myColor = ref<StoneColor>(StoneColor.Black);
+  // 是否等待远端落子（联机场景提示“思考中”）
+  const isThinking = ref(false);
+  // 联机下已消费的最大步序号，用于断线重连时向上游提供续传游标
+  const onlineLastStep = ref(0);
+  // 联机对局是否已结束（服务端判定终局后置 true，锁定棋盘防止继续落子与远端分叉）
+  const onlineEnded = ref(false);
+
+  // 是否轮到本方落子：单机恒为 true（双方共用同一终端）；联机按 currentPlayer 判断，
+  // 且服务端已判定终局时恒为 false（落子/停手/认输入口均会锁定）
+  const isMyTurn = computed(() => {
+    if (playMode.value === 'single') return true;
+    if (onlineEnded.value) return false;
+    return gameState.value.currentPlayer === myColor.value;
+  });
 
   // 复盘模式状态：非破坏式，仅快照历史落子并按步序号复原棋盘
   const isReplayMode = ref(false);
@@ -30,6 +48,32 @@ export const useGameStore = defineStore('game', () => {
 
   function resign(): void {
     goGame.value.resign();
+  }
+
+  // 联机：应用远端落子（落子合法性由引擎裁决），返回与单机落子相同的结果
+  function applyExternalMove(x: number, y: number): PlaceResult {
+    return goGame.value.placeStone(x, y);
+  }
+
+  // 联机：应用远端停手
+  function applyExternalPass(): void {
+    goGame.value.pass();
+  }
+
+  // 联机：开始一局在线对局，重置棋盘/退出复盘并按指定颜色与棋盘规格初始化
+  function startOnlineGame(opts: { color: StoneColor; boardSize: BoardSize }): void {
+    reset(opts.boardSize);
+    myColor.value = opts.color;
+    playMode.value = 'online';
+    onlineEnded.value = false;
+  }
+
+  // 联机：结束在线对局，恢复默认单机模式并复位联机相关状态
+  function endOnlineGame(): void {
+    playMode.value = 'single';
+    onlineLastStep.value = 0;
+    isThinking.value = false;
+    onlineEnded.value = false;
   }
 
   function reset(boardSize?: BoardSize): void {
@@ -114,6 +158,12 @@ export const useGameStore = defineStore('game', () => {
   return {
     goGame,
     gameState,
+    playMode,
+    myColor,
+    isThinking,
+    onlineLastStep,
+    onlineEnded,
+    isMyTurn,
     isReplayMode,
     replayMoves,
     replayIndex,
@@ -124,6 +174,10 @@ export const useGameStore = defineStore('game', () => {
     replayStepForward,
     replayStepBack,
     placeStone,
+    applyExternalMove,
+    applyExternalPass,
+    startOnlineGame,
+    endOnlineGame,
     undo,
     pass,
     resign,

@@ -23,15 +23,15 @@ pnpm build
 
 ## 2. 项目模块划分
 
-| 模块     | 包名               | 职责                                             | 状态                    |
-| -------- | ------------------ | ------------------------------------------------ | ----------------------- |
-| 游戏引擎 | `@go-game/core`    | 围棋棋谱规则、状态机、SGF 解析                   | ✅ 已实现               |
-| UI 组件  | `@go-game/ui`      | 棋盘 Canvas 渲染、信息面板、控制按钮             | ✅ 已实现               |
-| 本地存储 | `@go-game/storage` | IndexedDB（LocalForage）持久化                   | ✅ 已实现               |
-| BFF 服务 | `@go-game/server`  | Hono API 网关，Infisical 密钥管理，Supabase 代理 | 🚧 框架就绪，接口待实现 |
-| AI 对战  | `@go-game/ai`      | AI 引擎接口                                      | 🔧 预留（空壳）         |
-| 网络对战 | `@go-game/network` | 联机通信层（Supabase Realtime 客户端）           | 🔧 预留                 |
-| Web 应用 | `@go-game/web`     | 页面路由、状态管理、组合函数、弹窗               | ✅ 已实现               |
+| 模块     | 包名               | 职责                                                      | 状态                                    |
+| -------- | ------------------ | --------------------------------------------------------- | --------------------------------------- |
+| 游戏引擎 | `@go-game/core`    | 围棋棋谱规则、状态机、SGF 解析                            | ✅ 已实现                               |
+| UI 组件  | `@go-game/ui`      | 棋盘 Canvas 渲染、信息面板、控制按钮                      | ✅ 已实现                               |
+| 本地存储 | `@go-game/storage` | IndexedDB（LocalForage）持久化                            | ✅ 已实现                               |
+| BFF 服务 | `@go-game/server`  | Hono API 网关，Infisical 密钥管理，Supabase 代理，WS 广播 | 🚧 部分实现（auth/rooms ✅，ai 未实现） |
+| AI 对战  | `@go-game/ai`      | AI 引擎接口                                               | 🔧 预留（空壳）                         |
+| 网络对战 | `@go-game/network` | 联机通信层（BFF WebSocket 客户端）                        | ✅ 已实现                               |
+| Web 应用 | `@go-game/web`     | 页面路由、状态管理、组合函数、弹窗                        | ✅ 已实现                               |
 
 ## 3. 已实现功能清单
 
@@ -72,6 +72,7 @@ pnpm build
 - [x] Hono 路由骨架搭好（auth / rooms / ai 三大模块子应用）
 - [x] **auth 认证四接口**：register / login / logout / me（见 3.2.1）
 - [x] **邮箱验证回调**：`GET /api/auth/callback`（PKCE 会话换取，见 3.2.2）
+- [x] **联机房间接口**：`/api/rooms` 六端点（列表/创建/详情/加入/离开/落子）+ `GET /:id/ws` WebSocket 实时通道（服务端裁决 + 房间广播 + 断线宽限 + 心跳）
 
 > 说明：迁移到 Hono 后已移除 `next`、`react`、`react-dom`、`eslint-config-next` 依赖，改用 `apps/server` 独立的 `eslint.config.mjs`（替代原 `next lint`）；BFF 不再产出浏览器 bundle，原浏览器端 Supabase 客户端 `lib/supabase/client.ts` 一并删除。
 
@@ -104,22 +105,23 @@ pnpm build
 - [x] **GET `/api/auth/me`** — 返回当前登录用户信息（`supabase.auth.getUser()`）
 - [x] **GET `/api/auth/callback`** — 邮箱验证 PKCE 回调（`exchangeCodeForSession` 换取会话写 cookie）
 - [x] **POST `/api/auth/resend-confirmation`** — 已注册未验证邮箱重发确认邮件（`resend({ type: 'signup' })`）
-- [ ] **GET `/api/rooms`** — 查询公开房间列表（`supabase.from('rooms').select()`）
-- [ ] **POST `/api/rooms`** — 创建联机房间（`supabase.from('rooms').insert()`）
-- [ ] **GET `/api/rooms/[id]`** — 获取房间详情 + 已落子列表
-- [ ] **POST `/api/rooms/[id]/join`** — 加入房间（更新 `guest_id`）
-- [ ] **POST `/api/rooms/[id]/leave`** — 离开房间
-- [ ] **POST `/api/rooms/[id]/moves`** — 落子（校验颜色、轮次、坐标）→ `supabase.from('moves').insert()`
+- [x] **GET `/api/rooms`** — 查询公开房间列表（`status='waiting'`，批量附带房主 username）
+- [x] **POST `/api/rooms`** — 创建联机房间（`supabase.from('rooms').insert()`，`host_color='black'`）
+- [x] **GET `/api/rooms/[id]`** — 获取房间详情 + 按 step 升序的已落子列表
+- [x] **POST `/api/rooms/[id]/join`** — 加入房间（写入 `guest_id`、置 `playing`、广播 `player_joined`）
+- [x] **POST `/api/rooms/[id]/leave`** — 离开房间（waiting 删除 / playing 置 aborted）
+- [x] **POST `/api/rooms/[id]/moves`** — 落子/停手/认输（GoGame 重放裁决颜色、轮次、坐标）→ `supabase.from('moves').insert()`
+- [x] **GET `/api/rooms/[id]/ws`** — WebSocket 升级（鉴权 → snapshot → 事件推送 + 心跳 + 断线宽限）
 - [ ] **POST `/api/ai/move`** — AI 落子请求（难度、当前棋盘状态）→ 返回坐标
 
 ### 4.2 高优先级 — Vue 前端联机集成
 
 - [x] **AuthStore** — 登录/注册/登出/会话管理（通过 fetch BFF API）
 - [x] **登录/注册 UI** — 邮箱密码表单 + HomeView 登录入口
-- [ ] **房间列表页** — fetch `/api/rooms` → 列表渲染 → 加入创建
-- [ ] **Realtime 落子同步** — 前端 Supabase 客户端订阅 `moves` 表变更 → 渲染对手落子
-- [ ] **联机 GameView 适配** — 当前玩家校验、对手落子等待、双停手终局
-- [ ] **联机对局结束后保存** — 写入 `games` 表（含完整 SGF 棋谱）
+- [x] **房间列表/创建/加入** — fetch `/api/rooms`（列表 REST）→ 渲染 → 加入创建；加入后经 WS 建连进入对局
+- [x] **WebSocket 落子同步** — 前端 `WebSocketNetworkService` 订阅 `move_client` 事件 → 渲染对手落子（不再直连 Supabase Realtime）
+- [x] **联机 GameView 适配** — `gameStore` 联机字段（`playMode`/`myColor`/`isMyTurn`/`applyExternalMove`/`startOnlineGame`/`endOnlineGame`）+ 对手落子等待 + 双停手终局
+- [x] **联机对局结束后保存** — BFF 终局（双停手/认输/断线）时写入 `games` 表（含 SGF 棋谱 + `game_data` 快照）
 
 ### 4.3 中优先级
 
@@ -220,7 +222,7 @@ export default auth;
 - 前端不直接引入 `@supabase/supabase-js`，所有 Supabase 操作通过 `fetch('/api/...')` 代理
 - BFF 调用 `createClient(c)` 处理 cookie 认证
 - 需要绕过 RLS 的操作（如管理员查询所有用户）使用 `createAdminClient()`
-- Realtime 订阅（待实现）需在 `apps/web` 内新建 Vue 侧 Supabase 客户端直连（仅订阅，不写入）；BFF 侧不再保留浏览器客户端
+- **前端不直连 Supabase（含 Realtime）**：实时通道为 BFF WebSocket（`/api/rooms/[id]/ws`），落子走 REST（`POST /api/rooms/[id]/moves`）由 BFF 服务端裁决；前端仅持有同域 WebSocket 客户端 `@go-game/network`
 
 ## 6. TypeScript 类型约定
 
@@ -228,7 +230,7 @@ export default auth;
 - 枚举值（`StoneColor`、`BoardSize`、`GameStatus`）用于运行时比较
 - 接口（`Position`、`Move`、`GameState` 等）用于类型检查
 - 使用 `type` 导入（`import type { ... }`）防止运行时导入
-- 联机相关类型定义在 `@go-game/network` 包（待创建）
+- 联机相关类型定义在 `@go-game/network` 包（`INetworkService` / `WebSocketNetworkService`，已实现）
 - BFF API 请求/响应类型建议定义在 `apps/server/src/types/` 目录下
 
 ## 7. 包间依赖关系
@@ -238,6 +240,7 @@ export default auth;
   ├── @go-game/core       (workspace:*)     — 游戏引擎
   ├── @go-game/ui         (workspace:*)     — UI 组件
   ├── @go-game/storage    (workspace:*)     — IndexedDB
+  ├── @go-game/network    (workspace:*)     — BFF WebSocket 客户端（联机实时）
   ├── pinia               ^2.3
   ├── vue                 ^3.5
   └── vue-router           ^4.5
@@ -245,11 +248,12 @@ export default auth;
 @go-game/server (Hono BFF, :3001)
   ├── @go-game/core       (workspace:*)     — 共享围棋类型
   ├── hono                 ^4.13            — BFF 框架（路由 + 中间件）
-  ├── @hono/node-server    ^2.1             — Node.js 运行时适配
+  ├── @hono/node-server    ^2.1             — Node.js 运行时适配（内建 upgradeWebSocket）
+  ├── ws                   ^8.22            — WebSocket 服务（noServer，升级握手交给 upgradeWebSocket）
   ├── dotenv               ^17.4            — 加载 .env.local
   ├── @supabase/ssr        ^0.5             — SSR 客户端（cookie）
   ├── @supabase/supabase-js ^2.49           — JS 客户端
-  └── @infisical/sdk       ^2.0             — 密钥管理
+  └── @infisical/sdk       ^2.0             — 密钥管理（@types/ws ^8.18 为 devDep）
 
 @go-game/ui
   └── @go-game/core       (workspace:*)     — 类型依赖
@@ -258,9 +262,14 @@ export default auth;
   ├── localforage         ^1.10
   └── @go-game/core       (workspace:*)     — SavedGame 类型
 
-@go-game/ai / @go-game/network
-  └── (独立预留包，TypeScript 空壳)
+@go-game/ai
+  └── (独立预留包，TypeScript 空壳，无实现)
+
+@go-game/network
+  └── @go-game/core       (workspace:*)     — 类型引用（StoneColor / BoardSize / Move）
 ```
+
+> **依赖说明**：WebSocket 由 `@hono/node-server` 内建的 `upgradeWebSocket` 接管升级握手，配合 `ws` 的 `WebSocketServer({ noServer: true })` 注入（见 `apps/server/src/index.ts`）；早期方案曾引入 `@hono/node-ws`，已废弃移除，改为上述组合。
 
 Vite 通过 `resolve.alias` 直接引用各包源码目录，开发时无需预构建。
 
@@ -271,7 +280,7 @@ Vite 通过 `resolve.alias` 直接引用各包源码目录，开发时无需预�
 | 表名          | 说明             | 主键/引用                         | 核心字段                                                                                                                         |
 | ------------- | ---------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
 | `profiles`    | 用户扩展信息     | `id → auth.users`                 | `username`, `avatar_url`, `rating(1200)`                                                                                         |
-| `rooms`       | 对局房间         | `id UUID`                         | `host_id`, `guest_id`, `board_size(9/13/19)`, `status`                                                                           |
+| `rooms`       | 对局房间         | `id UUID`                         | `host_id`, `guest_id`, `board_size(9/13/19)`, `status`, `host_color(black/white)`                                                |
 | `moves`       | 落子记录         | `id UUID`, `room_id → rooms`      | `player_id`, `color(black/white)`, `x/y`, `step`, `is_pass`                                                                      |
 | `games`       | 已结束联机对局   | `id UUID`                         | `black_id`, `white_id`, `winner_id`, `result`, `sgf_data`, `game_data`, `komi(6.5)`                                              |
 | `saved_games` | 本地/AI 棋局快照 | `id UUID`, `user_id → auth.users` | `type(local/ai)`, `name`, `note`, `board_size`, `game_data(jsonb)`, `total_moves`, `difficulty(1-4)`, `user_color`, `deleted_at` |
@@ -295,15 +304,18 @@ Vite 通过 `resolve.alias` 直接引用各包源码目录，开发时无需预�
 
 - `board_size IN (9, 13, 19)`
 - `host_id <> guest_id`
+- `rooms.host_color IN ('black', 'white')`（默认 `'black'`，房主执子色，guest 恒为相反色）
+- `rooms.status` 取值 `waiting / playing / finished / aborted`（状态机 `waiting → playing → finished | aborted`；由 BFF 层管控，数据库未加 check 约束）
+- `moves (room_id, step)` 唯一索引（防止并发重复落子，冲突时接口返回 409）
 - `moves.x BETWEEN 0 AND 18`，`moves.y BETWEEN 0 AND 18`
 - `saved_games.type IN ('local', 'ai')`
 - `saved_games.difficulty BETWEEN 1 AND 4`（仅 `type = 'ai'` 使用）
 - `saved_games.user_color IN ('black', 'white')`（仅 `type = 'ai'` 使用）
 
-### Realtime 发布
+### Realtime 发布（已废弃，改由 BFF WebSocket）
 
-- `moves` 表加入 `supabase_realtime` publication
-- BFF 可通过 Supabase 客户端订阅 `INSERT` 事件转发给前端，或前端 Supabase 客户端直接订阅
+- 联机实时通道已改用 **BFF WebSocket**（`/api/rooms/[id]/ws`），落子由 BFF 服务端重放裁决后写库、再向房间内连接广播，不再依赖 Supabase Realtime
+- `moves` 表曾加入 `supabase_realtime` publication 的配置可保留不删，但当前不再使用
 
 ### 建表 SQL（参考）
 
@@ -385,3 +397,29 @@ alter table public.games
 - **BFF 生产启动**：`node dist/index.js`
 - **BFF 部署**：任意 Node.js 运行环境（不再依赖 Next.js 平台特性；`tsc` 只做编译不打包，`@infisical/sdk` 的原生二进制由 Node 运行时直接加载）
 - **前端部署**：Vercel / Netlify / Cloudflare Pages 等静态托管
+
+## 10. 未来建设方案（规划）
+
+> 以下为已明确的后续建设方向，本轮**均未实现**，仅写入规划；协议层的事件类型名已在上游预留。
+
+### 10.1 计时 / 读秒
+
+- **协议预留**：`clock`（服务端下发剩余时间 / 阶段切换）、`clock_tick`（倒计时 tick）事件类型已在服务端与 `@go-game/network` 客户端预留，本轮不发送。
+- **数据结构方向**：后续对 `rooms` 表新增 `time_control`（如基本时限 + 读秒次数），对 `moves` 表新增 `deadline` 或对局级 `turn_started_at` / `move_timeout` 字段来支持超时判负；超时触发逻辑走 BFF（服务端权威计时，避免客户端篡改）。
+
+### 10.2 聊天
+
+- **协议预留**：`chat` / `chat_message` 事件类型已预留（`sendChat` / `ChatMessage` 均已定义，当前为占位实现，不实际发送）。
+- **落地路径**：MVP 阶段可先在 BFF 内存中转发（不入库，房间生命周期结束即清）；后续需要历史记录时新建 `chat_messages` 表（`room_id`、`sender_id`、`content`、`created_at`）。
+
+### 10.3 观战 / 匹配 / 排位 / 私密房 / 再战换边
+
+- **观战**：当前 WS 的 `snapshot` / `move_client` 广播天然支持第三方只读连接，后续只需放开「非参与者可订阅」的鉴权并新增观战者身份标识。
+- **匹配 / 排位**：`profiles.rating`（默认 1200）字段已就绪，可在此基础上实现匹配队列与 Elo 更新；`games` 表已记录 `winner_id` 支撑战绩统计。
+- **邀请码 / 私密房**：在 `rooms` 表新增 `invite_code` / `visibility` 字段，房间列表与加入接口按可见性过滤即可。
+- **再战 / 换边**：复用现有 `host_color` 反转 + 新建 `rooms` 记录的流程，无需改协议。
+
+### 10.4 多实例演进
+
+- **现状约束**：`room-pool.ts` 为**进程内内存**实现（房间连接池、断线宽限定时器、心跳均存于单进程 `Map`），依赖「BFF 单实例长驻」假设。
+- **演进方向**：多实例部署时，将连接池注册 / 房间广播 / 断线宽限改为 **Redis pub/sub**（广播 + 房间状态）或 **Postgres LISTEN/NOTIFY**（DB 变更通知）等共享存储，避免广播与宽限在多进程间失效。

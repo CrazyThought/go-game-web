@@ -1,6 +1,6 @@
-import { StoneColor } from './types';
-import type { Position, TerritoryResult } from './types';
-import { getAdjacentPositions } from './board';
+import { StoneColor } from './types.js';
+import type { Position, TerritoryResult } from './types.js';
+import { getAdjacentPositions } from './board.js';
 
 export function calculateTerritory(
   board: StoneColor[][],

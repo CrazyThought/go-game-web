@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue';
+import { ref, computed, onMounted, onUnmounted, watch } from 'vue';
+import { storeToRefs } from 'pinia';
 import { useRouter } from 'vue-router';
 import { GoBoard, GameInfo, BoardSizeSelector, GameControls, ReplayControls } from '@go-game/ui';
 import { useGameStore } from '../stores/gameStore';
 import { useUIStore } from '../stores/uiStore';
+import { useOnlineGameStore } from '../stores/onlineGameStore';
 import { useGame } from '../composables/useGame';
 import { useStorage } from '../composables/useStorage';
 import { useKeyboard } from '../composables/useKeyboard';
@@ -25,10 +27,10 @@ const isMobile = useMediaQuery('(max-width: 1023px)');
 const gameStore = useGameStore();
 const uiStore = useUIStore();
 const {
-  handlePlaceStone,
+  handlePlaceStone: placeStoneLocal,
   handleUndo,
-  handlePass,
-  handleResign,
+  handlePass: passLocal,
+  handleResign: resignLocal,
   handleNewGame,
   handleBoardSizeChange,
   confirmNewGame,
@@ -37,6 +39,42 @@ const {
   handleEndSimulation,
   handleApplySimulation,
 } = useGame();
+const online = useOnlineGameStore();
+// 拆出顶层 ref 供模板直接响应式读取（Pinia store 属性为值，需 storeToRefs 保留响应性；
+// 模板中会自动解包，脚本内沿用 .value 写法）
+const {
+  phase: onlinePhase,
+  connectionState: onlineConnection,
+  resultText: onlineResultText,
+  // 当前房间是否已有对手（等待态文案据此区分「等待对手加入」与「等待开局」）
+  hasGuest: onlineHasGuest,
+} = storeToRefs(online);
+
+// 是否可操作：以服务端状态为准，必须处于 playing 且首帧快照已到达（连接 open）
+const canOperate = computed(
+  () => onlinePhase.value === 'playing' && onlineConnection.value === 'open',
+);
+
+// 联机对局进行中：退出会由服务端判负，需要弹窗二次确认并强调后果
+const isOnlinePlaying = computed(
+  () => gameStore.playMode === 'online' && onlinePhase.value === 'playing',
+);
+
+// 传给操作面板的「对局进行中」标记：联机看服务端阶段，单机沿用本地终局标记
+const isPlayingForControls = computed(() =>
+  gameStore.playMode === 'online' ? canOperate.value : !gameStore.gameState.isGameOver,
+);
+
+/**
+ * 传给操作面板的「对局已结束」标记。
+ * 联机模式下本地引擎的 isGameOver 永不置位，必须以服务端阶段（finished/aborted）为准，
+ * 否则终局时 isPlaying 与 isGameOver 同时为假，「保存棋局」按钮不会出现。
+ */
+const isGameOverForControls = computed(() =>
+  gameStore.playMode === 'online'
+    ? onlinePhase.value === 'finished' || onlinePhase.value === 'aborted'
+    : gameStore.gameState.isGameOver,
+);
 const storage = useStorage();
 const { isAutoPlaying, togglePlayPause, stopAutoPlay } = useReplay();
 
@@ -65,6 +103,78 @@ function handleExport(format: 'json' | 'sgf') {
   } else {
     storage.downloadSGF();
   }
+}
+
+// 联机桥接：本地落子成功后上报服务器；上报失败回滚本地棋子避免与远端分叉
+async function handlePlaceStone(pos: Position) {
+  // 联机守卫：连接未就绪或非对局阶段时不允许落子，避免与服务端状态分叉后收到 409
+  if (gameStore.playMode === 'online' && !canOperate.value) {
+    uiStore.toast(
+      onlineConnection.value !== 'open' ? '连接建立中，请稍候' : '当前不能操作',
+      'info',
+    );
+    return;
+  }
+
+  const ok = placeStoneLocal(pos);
+  if (!ok || gameStore.playMode !== 'online') return;
+
+  try {
+    await online.sendMove(pos.x, pos.y);
+    // 落子成交后轮到对手，进入等待态
+    gameStore.isThinking = true;
+  } catch (error) {
+    // 服务器拒绝（未轮到/非法/房间非对局中）：回滚本地落子，保持与服务器一致
+    gameStore.undo();
+    gameStore.onlineLastStep = gameStore.gameState.moveHistory.length;
+    uiStore.toast(error instanceof Error ? error.message : '落子上报失败', 'error');
+  }
+}
+
+// 联机桥接：本地停手成功后上报服务器
+async function handlePass() {
+  // 联机守卫：连接未就绪或非对局阶段时不允许停手
+  if (gameStore.playMode === 'online' && !canOperate.value) {
+    uiStore.toast(
+      onlineConnection.value !== 'open' ? '连接建立中，请稍候' : '当前不能操作',
+      'info',
+    );
+    return;
+  }
+
+  const ok = passLocal();
+  if (!ok || gameStore.playMode !== 'online') return;
+
+  try {
+    await online.sendPass();
+    gameStore.isThinking = true;
+  } catch (error) {
+    gameStore.undo();
+    gameStore.onlineLastStep = gameStore.gameState.moveHistory.length;
+    uiStore.toast(error instanceof Error ? error.message : '停手上报失败', 'error');
+  }
+}
+
+// 联机桥接：认输仅上报服务器，由服务端 game_end 统一提示终局
+async function handleResign() {
+  if (gameStore.playMode === 'online') {
+    // 联机守卫：连接未就绪或非对局阶段时不允许认输
+    if (!canOperate.value) {
+      uiStore.toast(
+        onlineConnection.value !== 'open' ? '连接建立中，请稍候' : '当前不能操作',
+        'info',
+      );
+      return;
+    }
+    try {
+      await online.sendResign();
+      gameStore.isThinking = true;
+    } catch (error) {
+      uiStore.toast(error instanceof Error ? error.message : '认输上报失败', 'error');
+    }
+    return;
+  }
+  resignLocal();
 }
 
 // 移动端底部操作面板：以下操作触发后自动关闭抽屉
@@ -119,7 +229,21 @@ function confirmDeadStones() {
 
 const router = useRouter();
 
+/**
+ * 返回首页入口：按对局阶段区分语义
+ * - 联机 playing：弹确认框（确认后服务端判负）
+ * - 联机 waiting / finished / aborted：直接回首页，不弹窗也不主动离房（等待房间需保留）
+ * - 单机：沿用「进度将清空」确认
+ */
 function handleExitClick() {
+  if (gameStore.playMode === 'online') {
+    if (onlinePhase.value === 'playing') {
+      uiStore.showExitConfirm = true;
+    } else {
+      router.push('/');
+    }
+    return;
+  }
   uiStore.showExitConfirm = true;
 }
 
@@ -140,9 +264,54 @@ function exitReplay() {
 
 function handleExitConfirm() {
   uiStore.showExitConfirm = false;
+  if (gameStore.playMode === 'online') {
+    // 联机离房与状态清理统一交给 onUnmounted：此处不能先 endOnlineGame/reset，
+    // 否则卸载时已判断不出联机状态，无法区分 waiting(detach) 与 playing(destroy→判负)
+    router.push('/');
+    return;
+  }
   gameStore.reset();
   router.push('/');
 }
+
+// 进入联机对局页：存在房间 id 时建立连接（快照重放 + 订阅实时事件）
+onMounted(() => {
+  if (gameStore.playMode === 'online' && online.activeRoomId) {
+    online.connectFromSnapshot(online.activeRoomId).catch((error) => {
+      uiStore.toast(error instanceof Error ? error.message : '连接联机对局失败', 'error');
+    });
+  }
+});
+
+/**
+ * 对局页内切房：全局等待浮框在 /game 页面进入房间时不重复导航（router.push 到当前路由
+ * 不会触发重新挂载，onMounted 也就不会执行），改由这里监听 activeRoomId 变化后建连。
+ * 与 onMounted 的重复调用由 store 的幂等判断兜住，无需额外标记。
+ */
+watch(
+  () => online.activeRoomId,
+  (id) => {
+    if (id && gameStore.playMode === 'online') {
+      online.connectFromSnapshot(id).catch((error) => {
+        uiStore.toast(error instanceof Error ? error.message : '连接联机对局失败', 'error');
+      });
+    }
+  },
+);
+
+// 离开页面时按阶段清理联机连接（覆盖浏览器返回等未走退出弹窗的路径）
+onUnmounted(() => {
+  // 非联机（含已 reset 的单机）无需处理
+  if (gameStore.playMode !== 'online') return;
+  // 等待中离开：只断连退订，保留房间，让全局等待浮框继续展示
+  if (onlinePhase.value === 'waiting') {
+    online.detach();
+    return;
+  }
+  // 对局中/已终局：销毁连接并清理状态（playing 离开由服务端判负；
+  // 终局阶段 store 的 destroy 不会再发送离房请求）
+  online.destroy();
+});
 </script>
 
 <template>
@@ -160,10 +329,44 @@ function handleExitConfirm() {
         </div>
         <div class="flex items-center gap-4">
           <BoardSizeSelector
+            v-if="gameStore.playMode !== 'online'"
             :model-value="uiStore.selectedBoardSize"
             @change="handleBoardSizeChange"
           />
           <span
+            v-if="
+              gameStore.playMode === 'online' &&
+              onlinePhase === 'playing' &&
+              onlineConnection === 'open'
+            "
+            class="px-2 py-1 text-xs font-medium rounded bg-sky-100 text-sky-700"
+          >
+            {{ gameStore.isThinking ? '等待对手落子' : '轮到你落子' }}
+          </span>
+          <!-- 联机状态徽章：完全以服务端 phase 与连接状态为准 -->
+          <span
+            v-if="gameStore.playMode === 'online'"
+            class="px-2 py-1 text-xs font-medium rounded"
+            :class="
+              onlinePhase === 'finished' || onlinePhase === 'aborted'
+                ? 'bg-red-100 text-red-700'
+                : 'bg-green-100 text-green-700'
+            "
+          >
+            {{
+              onlineConnection === 'connecting'
+                ? '连接中…'
+                : onlinePhase === 'waiting'
+                  ? onlineHasGuest
+                    ? '对手已加入，等待开始棋局'
+                    : '等待对手加入'
+                  : onlinePhase === 'finished' || onlinePhase === 'aborted'
+                    ? '已结束'
+                    : '进行中'
+            }}
+          </span>
+          <span
+            v-else
             class="px-2 py-1 text-xs font-medium rounded"
             :class="{
               'bg-violet-100 text-violet-700': gameStore.isReplayMode,
@@ -220,7 +423,9 @@ function handleExitConfirm() {
             :dead-stones="deadStones"
             :disabled="
               (gameStore.gameState.isGameOver && !uiStore.showDeadStoneMarker) ||
-              gameStore.isReplayMode
+              gameStore.isReplayMode ||
+              (gameStore.playMode === 'online' && (!gameStore.isMyTurn || gameStore.isThinking)) ||
+              (gameStore.playMode === 'online' && !canOperate)
             "
             :mark-mode="uiStore.showDeadStoneMarker"
             :current-player="gameStore.gameState.currentPlayer"
@@ -242,6 +447,17 @@ function handleExitConfirm() {
 
         <!-- Sidebar -->
         <aside v-if="!gameStore.isReplayMode" class="w-full lg:w-[260px] shrink-0 space-y-4">
+          <!-- 联机终局结果条：以服务端 result 文案展示，避免本地状态与实际不一致 -->
+          <div
+            v-if="
+              gameStore.playMode === 'online' &&
+              (onlinePhase === 'finished' || onlinePhase === 'aborted') &&
+              onlineResultText
+            "
+            class="bg-white rounded-lg shadow px-4 py-3 text-sm font-medium text-gray-800"
+          >
+            对局结束：{{ onlineResultText }}
+          </div>
           <div class="relative">
             <GameInfo
               :territory="gameStore.gameState.territory"
@@ -315,10 +531,11 @@ function handleExitConfirm() {
 
           <GameControls
             v-if="!isMobile"
-            :can-undo="gameStore.canUndo()"
-            :is-playing="!gameStore.gameState.isGameOver"
+            :can-undo="gameStore.playMode !== 'online' && gameStore.canUndo()"
+            :is-playing="isPlayingForControls"
+            :online="gameStore.playMode === 'online'"
             :is-simulation="gameStore.gameState.isSimulationMode"
-            :is-game-over="gameStore.gameState.isGameOver"
+            :is-game-over="isGameOverForControls"
             @new-game="handleNewGame"
             @undo="handleUndo"
             @pass="handlePass"
@@ -385,8 +602,14 @@ function handleExitConfirm() {
       @cancel="cancelNewGame"
     />
 
+    <!-- 联机对局中退出会判负，使用专门的标题与说明；其他情况沿用组件默认文案 -->
     <ExitConfirmModal
       v-if="uiStore.showExitConfirm"
+      :title="isOnlinePlaying ? '退出联机对局' : undefined"
+      :message="
+        isOnlinePlaying ? '当前正在联机对局中，退出将判负（对手获胜），确认退出？' : undefined
+      "
+      :confirm-text="isOnlinePlaying ? '确认退出' : undefined"
       @close="uiStore.showExitConfirm = false"
       @confirm="handleExitConfirm"
     />
@@ -394,10 +617,11 @@ function handleExitConfirm() {
     <MobileControlsSheet
       v-if="isMobile && !gameStore.isReplayMode"
       :open="uiStore.showMobileControls"
-      :can-undo="gameStore.canUndo()"
-      :is-playing="!gameStore.gameState.isGameOver"
+      :can-undo="gameStore.playMode !== 'online' && gameStore.canUndo()"
+      :is-playing="isPlayingForControls"
+      :online="gameStore.playMode === 'online'"
       :is-simulation="gameStore.gameState.isSimulationMode"
-      :is-game-over="gameStore.gameState.isGameOver"
+      :is-game-over="isGameOverForControls"
       @close="uiStore.showMobileControls = false"
       @new-game="handleMobileNewGame"
       @undo="handleUndo"

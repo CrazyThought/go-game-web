@@ -1,10 +1,15 @@
 <script setup lang="ts">
-defineProps<{
-  canUndo: boolean;
-  isPlaying: boolean;
-  isSimulation: boolean;
-  isGameOver: boolean;
-}>();
+withDefaults(
+  defineProps<{
+    canUndo: boolean;
+    isPlaying: boolean;
+    isSimulation: boolean;
+    isGameOver: boolean;
+    /** 联机模式：隐藏「新局」与「模拟」等本地专属入口 */
+    online?: boolean;
+  }>(),
+  { online: false },
+);
 
 const emit = defineEmits<{
   'new-game': [];
@@ -23,7 +28,9 @@ const emit = defineEmits<{
   <div class="bg-white rounded-lg shadow p-4 space-y-2">
     <h3 class="font-bold text-lg text-gray-800 mb-3">操作</h3>
 
+    <!-- 新局为本地对局入口，联机模式下隐藏 -->
     <button
+      v-if="!online"
       class="w-full px-4 py-2 bg-amber-500 text-white rounded-md hover:bg-amber-600 transition-colors text-sm font-medium"
       @click="emit('new-game')"
     >
@@ -65,7 +72,8 @@ const emit = defineEmits<{
       </button>
     </div>
 
-    <div class="border-t pt-2 space-y-2">
+    <!-- 模拟对局为本地能力，联机模式下整块隐藏 -->
+    <div v-if="!online" class="border-t pt-2 space-y-2">
       <div v-if="!isSimulation">
         <button
           class="w-full px-4 py-2 bg-purple-500 text-white rounded-md hover:bg-purple-600 transition-colors text-sm font-medium disabled:opacity-40 disabled:cursor-not-allowed"

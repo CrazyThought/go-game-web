@@ -14,6 +14,7 @@
   },
   "dependencies": {
     "@go-game/core": "workspace:*",
+    "@go-game/network": "workspace:*",
     "@go-game/storage": "workspace:*",
     "@go-game/ui": "workspace:*",
     "pinia": "^2.3.0",

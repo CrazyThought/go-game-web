@@ -1,6 +1,6 @@
-import type { Move, Position } from './types';
-import { StoneColor } from './types';
-import { createEmptyBoard } from './board';
+import type { Move, Position } from './types.js';
+import { StoneColor } from './types.js';
+import { createEmptyBoard } from './board.js';
 
 const SGF_COLUMNS = 'abcdefghijklmnopqrs';
 

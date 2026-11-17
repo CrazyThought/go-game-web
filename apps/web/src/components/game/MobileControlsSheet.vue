@@ -1,13 +1,18 @@
 <script setup lang="ts">
 import { GameControls } from '@go-game/ui';
 
-defineProps<{
-  open: boolean;
-  canUndo: boolean;
-  isPlaying: boolean;
-  isSimulation: boolean;
-  isGameOver: boolean;
-}>();
+withDefaults(
+  defineProps<{
+    open: boolean;
+    canUndo: boolean;
+    isPlaying: boolean;
+    isSimulation: boolean;
+    isGameOver: boolean;
+    /** 联机模式：透传给 GameControls，隐藏本地专属入口 */
+    online?: boolean;
+  }>(),
+  { online: false },
+);
 
 const emit = defineEmits<{
   close: [];
@@ -47,6 +52,7 @@ const emit = defineEmits<{
         </div>
 
         <GameControls
+          :online="online"
           :can-undo="canUndo"
           :is-playing="isPlaying"
           :is-simulation="isSimulation"

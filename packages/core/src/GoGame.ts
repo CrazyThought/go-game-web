@@ -1,5 +1,5 @@
-import { StoneColor, BoardSize } from './types';
-import type { GameState, Move, PlaceResult, Position, TerritoryResult } from './types';
+import { StoneColor, BoardSize } from './types.js';
+import type { GameState, Move, PlaceResult, Position, TerritoryResult } from './types.js';
 import {
   cloneBoard,
   countLiberties,
@@ -8,9 +8,9 @@ import {
   getGroup,
   opponentColor,
   removeGroup,
-} from './board';
-import { calculateTerritory } from './territory';
-import { generateSGF, parseSGF as parseSGFText } from './sgf';
+} from './board.js';
+import { calculateTerritory } from './territory.js';
+import { generateSGF, parseSGF as parseSGFText } from './sgf.js';
 
 function createInitialState(boardSize: BoardSize): GameState {
   return {
@@ -222,9 +222,7 @@ export class GoGame {
     if (this.state.moveHistory.length >= 2) {
       const prevPass = this.state.moveHistory[this.state.moveHistory.length - 1];
       this.state.consecutivePasses =
-        prevPass.position === null
-          ? Math.max(0, this.state.consecutivePasses - 1)
-          : 0;
+        prevPass.position === null ? Math.max(0, this.state.consecutivePasses - 1) : 0;
     } else {
       this.state.consecutivePasses = 0;
     }

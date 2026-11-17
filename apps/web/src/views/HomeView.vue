@@ -32,6 +32,15 @@ function handleImportGame() {
   uiStore.showLoadModal = true;
 }
 
+// 联机对战入口：需登录，未登录仅提示不跳转
+function handleOnlineGame() {
+  if (!authStore.isAuthenticated) {
+    uiStore.toast('请先登录后再进行联机对战', 'warning');
+    return;
+  }
+  router.push('/rooms');
+}
+
 function handleGameLoaded() {
   router.push('/game');
 }
@@ -142,6 +151,22 @@ async function handleLogout() {
           </span>
         </button>
 
+        <button class="btn-primary btn-violet" @click="handleOnlineGame">
+          <span class="flex items-center justify-center gap-2">
+            <svg
+              class="w-5 h-5"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              viewBox="0 0 24 24"
+            >
+              <path stroke-linecap="round" stroke-linejoin="round" d="M8 9l4-4 4 4m0 6l-4 4-4-4" />
+              <path stroke-linecap="round" stroke-linejoin="round" d="M12 5v14" />
+            </svg>
+            联机对战
+          </span>
+        </button>
+
         <button class="btn-primary btn-blue" @click="handleImportGame">
           <span class="flex items-center justify-center gap-2">
             <svg
@@ -212,6 +237,10 @@ async function handleLogout() {
 .btn-blue {
   @apply bg-gradient-to-r from-blue-500 to-indigo-500
     hover:from-blue-600 hover:to-indigo-600;
+}
+.btn-violet {
+  @apply bg-gradient-to-r from-violet-500 to-purple-500
+    hover:from-violet-600 hover:to-purple-600;
 }
 .btn-emerald {
   @apply bg-gradient-to-r from-emerald-500 to-green-600

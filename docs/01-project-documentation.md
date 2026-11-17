@@ -2,14 +2,14 @@
 
 ## 1. 概述
 
-网页围棋（Go Game Monorepo）是一个基于 **Vue 3 + Hono (BFF) + TypeScript + Supabase** 的全栈围棋应用，采用 **pnpm Workspace Monorepo** 架构。项目实现完整围棋规则（落子、提子、打劫、中国数子法），支持本地 IndexedDB 持久化、棋局导入导出（JSON/SGF）、模拟复盘、Supabase 在线联机对战等功能。
+网页围棋（Go Game Monorepo）是一个基于 **Vue 3 + Hono (BFF) + TypeScript + Supabase** 的全栈围棋应用，采用 **pnpm Workspace Monorepo** 架构。项目实现完整围棋规则（落子、提子、打劫、中国数子法），支持本地 IndexedDB 持久化、棋局导入导出（JSON/SGF）、模拟复盘、1v1 联机对战（房间制，BFF WebSocket 实时通道）等功能。
 
 **三层架构**：
 
 ```
-Vue 3 前端 (apps/web)  →  Hono BFF (apps/server)  →  Supabase (PostgreSQL + Auth + Realtime)
-     Vite dev server            Hono 路由                     with RLS policies
-     :3000 (代理 /api → 3001)   :3001                         (managed via Infisical)
+Vue 3 前端 (apps/web)  →  Hono BFF (apps/server)  →  Supabase (PostgreSQL + Auth)
+     Vite dev server            Hono 路由 + WebSocket         with RLS policies
+     :3000 (代理 /api → 3001)   :3001 (联机实时走 BFF WS)     (managed via Infisical)
 ```
 
 仓库名：`go_game_web`，Git 根目录为 `go-game-monorepo/`。
@@ -76,7 +76,7 @@ go-game-monorepo/
 │       │   ├── app.ts                # Hono 应用实例：logger + cors(/api/*) + onError 兜底 + 路由挂载
 │       │   ├── routes/
 │       │   │   ├── auth.ts           # 认证接口（register/login/logout/me/callback/resend-confirmation）
-│       │   │   ├── rooms.ts          # 房间接口（501 占位，待实现）
+│       │   │   ├── rooms.ts          # 房间接口（REST 6 端点 + WS 实时通道，已实现）
 │       │   │   └── ai.ts             # AI 接口（501 占位，待实现）
 │       │   └── lib/
 │       │       ├── infisical/index.ts  # Infisical SDK 封装（60s 缓存 secrets）
@@ -107,7 +107,7 @@ go-game-monorepo/
 │   ├── storage/                      # 本地持久化存储
 │   │   └── src/GameStorage.ts        # LocalForage 单例（GoGameDB → savedGames store）
 │   ├── ai/                           # AI 对战引擎（预留，typescript 空壳）
-│   └── network/                      # 网络对战通信（预留，typescript 空壳）
+│   └── network/                      # 联机通信层（BFF WebSocket 客户端，已实现）
 ├── docs/                             # 项目文档（01 架构 / 02 实现计划 / 03 SOP）
 ├── .gitignore
 ├── .npmrc                            # pnpm 配置
@@ -181,6 +181,7 @@ territory: TerritoryResult   # 实时目数统计
 2. **服务端认证**：使用 `@supabase/ssr` 的 `createServerClient` 在 Hono 路由中读写 cookie，完成用户会话管理
 3. **Admin 权限操作**：`createAdminClient` 使用 `service_role` key 执行需要绕过 RLS 的特权操作
 4. **API 代理**：前端通过 `fetch('/api/...')` 调用 BFF，BFF 再操作 Supabase，前端不直接持有 Supabase 密钥
+5. **WebSocket 广播**：联机实时通道由 BFF 承载（`/api/rooms/[id]/ws`），落子写库后由 BFF 进程内连接池直接向房间广播，不依赖 Supabase Realtime
 
 **Cookie 会话适配**（迁移要点）：迁移到 Hono 后不再有 `cookies()` / `NextResponse`。[lib/supabase/server.ts](../apps/server/src/lib/supabase/server.ts) 暴露 `createClient(c: Context)`：
 
@@ -195,7 +196,7 @@ territory: TerritoryResult   # 实时目数统计
 | `server.ts→createClient(c)`    | [lib/supabase/server.ts](../apps/server/src/lib/supabase/server.ts) | 路由中服务端操作（含 cookie 读写） | Infisical `SUPABASE_URL` + `SUPABASE_PUBLISHABLE_KEY`  |
 | `admin.ts→createAdminClient()` | [lib/supabase/admin.ts](../apps/server/src/lib/supabase/admin.ts)   | 绕过 RLS 的特权操作                | Infisical `SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY` |
 
-> 说明：原浏览器端客户端 `lib/supabase/client.ts` 已随迁移删除——BFF 不再产出浏览器 bundle，前端也不直接持有 Supabase 密钥。若未来联机需要前端直连 Realtime 订阅，应在 `apps/web` 内新建 Vue 侧客户端。
+> 说明：原浏览器端客户端 `lib/supabase/client.ts` 已随迁移删除——BFF 不再产出浏览器 bundle，前端也不直接持有 Supabase 密钥。联机实时通道由 BFF WebSocket（`/api/rooms/[id]/ws`）承载，前端仅通过同域 WebSocket 客户端（`@go-game/network`）连接，无需直连 Supabase Realtime、也不持有 Supabase 密钥。
 
 **Infisical 密钥管理**（[lib/infisical/index.ts](../apps/server/src/lib/infisical/index.ts)）：
 
@@ -211,9 +212,9 @@ territory: TerritoryResult   # 实时目数统计
 - 允许 `Content-Type` / `Authorization` header，支持 `credentials: true`（cookie 认证）
 - 原 `next.config.mjs` 的 `headers()` CORS 方案已随迁移废弃
 
-**API 路由结构**（Hono 子应用，auth 模块已实现，rooms / ai 待实现）：
+**API 路由结构**（Hono 子应用，auth / rooms 已实现，ai 待实现）：
 
-各模块拆分为独立 Hono 子应用（`routes/auth.ts` / `routes/rooms.ts` / `routes/ai.ts`），由 [app.ts](../apps/server/src/app.ts) 通过 `app.route('/api/auth', auth)` 等方式挂载；接口路径与状态码与迁移前完全一致。
+各模块拆分为独立 Hono 子应用（`routes/auth.ts` / `routes/rooms.ts` / `routes/ai.ts`），由 [app.ts](../apps/server/src/app.ts) 通过 `app.route('/api/auth', auth)` 等方式挂载；接口路径、请求体与成功响应保持不变，**错误响应统一为 `{ error: string, code?: string }`，状态码按上游错误语义映射**（认证接口见下方「认证错误契约」）。
 
 | 方法 | 路径                            | 说明                       | 状态      |
 | ---- | ------------------------------- | -------------------------- | --------- |
@@ -223,15 +224,36 @@ territory: TerritoryResult   # 实时目数统计
 | GET  | `/api/auth/me`                  | 获取当前用户               | ✅ 已实现 |
 | GET  | `/api/auth/callback`            | 邮箱验证 PKCE 回调         | ✅ 已实现 |
 | POST | `/api/auth/resend-confirmation` | 重发注册确认邮件           | ✅ 已实现 |
-| GET  | `/api/rooms`                    | 房间列表                   | 🚧 501    |
-| POST | `/api/rooms`                    | 创建房间                   | 🚧 501    |
-| GET  | `/api/rooms/[id]`               | 房间详情                   | 🚧 501    |
-| POST | `/api/rooms/[id]/join`          | 加入房间                   | 🚧 501    |
-| POST | `/api/rooms/[id]/leave`         | 离开房间                   | 🚧 501    |
-| POST | `/api/rooms/[id]/moves`         | 落子                       | 🚧 501    |
+| GET  | `/api/rooms`                    | 房间列表                   | ✅ 已实现 |
+| POST | `/api/rooms`                    | 创建房间                   | ✅ 已实现 |
+| GET  | `/api/rooms/[id]`               | 房间详情                   | ✅ 已实现 |
+| POST | `/api/rooms/[id]/join`          | 加入房间                   | ✅ 已实现 |
+| POST | `/api/rooms/[id]/leave`         | 离开房间                   | ✅ 已实现 |
+| POST | `/api/rooms/[id]/moves`         | 落子（服务端裁决）         | ✅ 已实现 |
+| GET  | `/api/rooms/[id]/ws`            | 房间 WebSocket 实时通道    | ✅ 已实现 |
 | POST | `/api/ai/move`                  | AI 落子                    | 🚧 501    |
 
-**联机对战数据流（通过 BFF）**：
+**认证错误契约（统一映射）**：
+
+认证接口（register / login / logout / resend-confirmation / callback）的失败响应统一由 [lib/supabase/auth-error.ts](../apps/server/src/lib/supabase/auth-error.ts) 映射：响应体形如 `{ error, code }`，`error` 为中文提示、`code` 为业务错误码，前端据此展示提示或做分支处理。
+
+| 上游情况                                                                                                                                  | 响应状态                                   | code                        | 中文提示                               |
+| ----------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ | --------------------------- | -------------------------------------- |
+| 网络不可达（`AuthRetryableFetchError`）                                                                                                   | 502                                        | `AUTH_UPSTREAM_UNREACHABLE` | 认证服务暂时不可用，请稍后重试         |
+| 上游 5xx（含确认邮件发送失败 `unexpected_failure`）                                                                                       | 502                                        | `AUTH_UPSTREAM_ERROR`       | 认证服务暂时不可用，请稍后重试         |
+| 限流（`over_email_send_rate_limit` / `over_request_rate_limit` / 429）                                                                    | 429                                        | `AUTH_RATE_LIMITED`         | 操作过于频繁，请稍后重试               |
+| 邮箱已注册（`email_exists` / `user_already_exists`）                                                                                      | 409                                        | `EMAIL_ALREADY_REGISTERED`  | 该邮箱已被注册，请直接登录             |
+| 邮箱未验证（`email_not_confirmed`）                                                                                                       | 401                                        | `EMAIL_NOT_CONFIRMED`       | 邮箱尚未验证，请先查收验证邮件         |
+| 登录凭证错误（`invalid_credentials`）                                                                                                     | 401                                        | `INVALID_CREDENTIALS`       | 邮箱或密码错误                         |
+| 邮箱格式非法（`email_address_invalid` / `validation_failed`）                                                                             | 400                                        | `INVALID_EMAIL`             | 邮箱格式不正确，请检查后重试           |
+| 密码过弱（`weak_password`）                                                                                                               | 400                                        | `WEAK_PASSWORD`             | 密码强度不足，请至少使用 6 位字符      |
+| 注册被关闭（`signup_disabled`）                                                                                                           | 403                                        | `SIGNUP_DISABLED`           | 当前未开放注册                         |
+| 验证链接无效/过期（`pkce_code_verifier_not_found` / `flow_state_not_found` / `flow_state_expired` / `bad_code_verifier` / `otp_expired`） | 400                                        | `EMAIL_VERIFICATION_FAILED` | 验证链接无效或已过期，请重新登录或重试 |
+| 其他 4xx                                                                                                                                  | 接口默认（register/resend 400、login 401） | 上游 code 或 `AUTH_ERROR`   | 操作失败，请稍后重试（原文仅进日志）   |
+
+同时 BFF 会输出结构化日志 `[auth] <scope> failed: { name, status, code, message }`，其中 `scope` 为具体接口动作；原始英文错误（如 `Error sending confirmation email`）只进日志、不回传前端。
+
+**联机对战数据流（通过 BFF，实时走 BFF WebSocket）**：
 
 ```
 [Vue 前端]  fetch('/api/auth/login', { email, password })
@@ -240,13 +262,17 @@ territory: TerritoryResult   # 实时目数统计
     ↓ (set auth cookie)
 [Vue 前端]  fetch('/api/rooms', { method: 'POST', body: { board_size } })
     ↓
-[Hono BFF]  createClient(c) → supabase.from('rooms').insert()
+[Hono BFF]  createClient(c) → supabase.from('rooms').insert() → 返回房间信息
+    ↓
+[Vue 前端]  new WebSocket(`/api/rooms/${roomId}/ws?lastStep=0`)
+    ↓
+[Hono BFF]  upgradeWebSocket：鉴权(401/403) → 建连 → 下发 snapshot（房间 + 已落子 + 我的颜色）
     ↓
 [Vue 前端]  fetch(`/api/rooms/${roomId}/moves`, { method: 'POST', body: { x, y } })
     ↓
-[Hono BFF]  createClient(c) → supabase.from('moves').insert()
-    ↓ (Supabase Realtime)
-[对手]  收到 INSERT 事件 → 棋盘更新
+[Hono BFF]  用 GoGame 重放棋谱裁决 → supabase.from('moves').insert()
+    ↓ (BFF 进程内连接池 broadcast)
+[对手]  WS 收到 move_client 事件 → 棋盘更新
 ```
 
 ### 4.3 状态管理层（apps/web/src/stores/）
@@ -392,7 +418,7 @@ interface SavedGame {
 | 序号 | 表名          | 说明             | 关键字段                                                                                                                        |
 | ---- | ------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------- |
 | 1    | `profiles`    | 用户扩展信息     | `id → auth.users`, `username`, `avatar_url`, `rating(1200)`                                                                     |
-| 2    | `rooms`       | 对局房间         | `host_id`, `guest_id`, `board_size`, `status`                                                                                   |
+| 2    | `rooms`       | 对局房间         | `host_id`, `guest_id`, `board_size(9/13/19)`, `status`, `host_color(black/white)`                                               |
 | 3    | `moves`       | 落子记录         | `room_id`, `player_id`, `color`, `x/y`, `step`, `is_pass`                                                                       |
 | 4    | `games`       | 已结束联机对局   | `black_id`, `white_id`, `winner_id`, `result`, `sgf_data`, `game_data`, `komi`                                                  |
 | 5    | `saved_games` | 本地/AI 棋局快照 | `user_id`, `type(local/ai)`, `name`, `note`, `board_size`, `game_data`, `total_moves`, `difficulty`, `user_color`, `deleted_at` |
@@ -412,7 +438,9 @@ interface SavedGame {
 **额外配置**：
 
 - **自动触发器**：新用户注册 → 自动创建 `profiles` 记录；`updated_at` 自动维护
-- **Realtime**：`moves` 表已加入 `supabase_realtime` 发布，BFF 可通过 Supabase 客户端订阅落子事件
+- **Realtime**：联机实时通道已改用 **BFF WebSocket 广播**（落子写库后由 BFF 直接向房间内连接推送），不再依赖 Supabase Realtime；`moves` 表曾加入 `supabase_realtime` 发布的配置可保留不删，但当前不再使用
+- **房间状态机**：`rooms.status` 取值为 `waiting → playing → finished | aborted`，由 BFF 层管控（数据库未加 check 约束）
+- **断线宽限**：对局中 WS 连接断开后进入 30 秒宽限期，期间重连则增量续传（`lastStep` 补拉），超时置 `aborted` 并广播 `player_left` / `game_end`
 - **工具函数**：`is_room_participant(room_id, user_id)` — 供 BFF 服务端判断房间归属
 - **软删除墓碑**：`saved_games` 删除仅标记 `deleted_at`，不物理删除，避免多端同步时已删数据被云端"复活"
 - **快照格式约定**：云端权威格式为 `game_data(jsonb)`（`GoGame.serialize()` 的 JSON 快照），`sgf_data` 仅作导出/分享，避免格式漂移
@@ -434,9 +462,10 @@ GameView.vue
  ├── <ExitConfirmModal> ──(emit: confirm)──→ gameStore.reset() + router.push('/')
  └── <SavedGamesModal> ←──(props: storage)──→ useStorage.loadGame / deleteGame / download*
 
-[联机相关（待实现）]
- Vue ↔ BFF API: fetch('/api/auth/...', ...) / fetch('/api/rooms/...', ...)
- BFF ↔ Supabase: createClient(c).from('rooms/moves/games').insert/select
+[联机相关（已实现）]
+ Vue ↔ BFF: fetch('/api/rooms/...')（REST 建/加房/离开/落子）+ WebSocket('/api/rooms/[id]/ws')（实时事件）
+ BFF ↔ Supabase: createClient(c).from('rooms/moves/games').insert/select + GoGame 重放裁决
+ BFF ↔ 房间连接: room-pool 进程内连接池 → broadcast（snapshot / move_client / player_joined / player_left / game_end）
 ```
 
 ## 6. 数据流
@@ -447,19 +476,19 @@ GameView.vue
 用户交互 → UI 组件 emit → composable 处理 → Pinia store 操作 → GoGame 引擎计算 → computed 响应 → UI 更新
 ```
 
-### 6.2 联机对局（通过 BFF）
+### 6.2 联机对局（通过 BFF WebSocket）
 
 ```
-用户交互 → Vue 组件 fetch() → BFF Hono 路由 → createClient(c) → Supabase
-    ↓ (Supabase Realtime)
-对手 → Supabase 推送 → BFF/前端订阅 → 棋盘更新
+用户交互（落子/停手/认输） → fetch POST /api/rooms/[id]/moves → BFF Hono 路由 → createClient(c)
+    ↓ BFF 用 GoGame 重放棋谱裁决 → 写 moves → broadcast
+对手 → WS 收到 move_client / game_end 事件 → 棋盘更新（applyExternalMove）
 ```
 
 - **单向数据流**：State → View → Action → State
 - **引擎与 UI 分离**：GoGame（纯逻辑） → gameStore（Pinia 桥接） → Vue 组件（响应式渲染）
 - **本地持久化**：gameStore.serialize() ↔ GameStorage（IndexedDB）
 - **云端持久化**：fetch BFF API → createClient(c) → Supabase（PostgreSQL）
-- **Realtime**：Supabase Channel → INSERT on `moves` → 前端监听 → 渲染
+- **实时通道**：BFF WebSocket（`/api/rooms/[id]/ws`），由 BFF 自产自播（snapshot / move_client / player_joined / player_left / game_end），前端经 `@go-game/network` 消费
 
 ## 7. GoBoard Canvas 渲染架构
 
@@ -507,8 +536,11 @@ GameView.vue
   ├── localforage         ^1.10            — IndexedDB 抽象
   └── @go-game/core       (workspace:*)     — SavedGame 类型
 
-@go-game/ai / @go-game/network
+@go-game/ai
   └── (独立预留包，TypeScript 空壳，无实现)
+
+@go-game/network
+  └── @go-game/core       (workspace:*)     — BFF WebSocket 客户端（INetworkService / WebSocketNetworkService）
 ```
 
 Vite 通过 `resolve.alias` 直接引用各包源码目录，开发时无需预构建。

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue';
 import BaseModal from '../BaseModal.vue';
-import { useAuthStore } from '../../stores/authStore';
+import { AuthRequestError, useAuthStore } from '../../stores/authStore';
 
 const emit = defineEmits<{
   close: [];
@@ -41,7 +41,9 @@ async function submit() {
       }
     }
   } catch (e) {
-    error.value = e instanceof Error ? e.message : '操作失败';
+    // 仅展示 AuthRequestError 携带的中文文案；断网（TypeError）、JSON 解析等异常
+    // 统一提示网络异常，避免把英文原始报错泄漏给用户
+    error.value = e instanceof AuthRequestError ? e.message : '网络异常，请检查网络后重试';
   }
 }
 
@@ -63,7 +65,8 @@ async function handleResend() {
     await authStore.resendConfirmation(duplicateEmail.value, window.location.origin);
     message.value = '验证邮件已重新发送，请查收邮箱';
   } catch (e) {
-    error.value = e instanceof Error ? e.message : '重发失败';
+    // 与提交逻辑一致：只透出中文提示，其余异常统一按网络异常处理
+    error.value = e instanceof AuthRequestError ? e.message : '网络异常，请检查网络后重试';
   } finally {
     resending.value = false;
   }

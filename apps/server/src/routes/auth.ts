@@ -1,8 +1,9 @@
 /**
  * 认证相关路由（挂载于 /api/auth）。
  *
- * 由 Next.js App Router 的 6 个 route.ts 迁移而来，接口路径、请求体、响应体与
- * 状态码契约与迁移前完全一致：
+ * 由 Next.js App Router 的 6 个 route.ts 迁移而来，接口路径与请求体保持不变；
+ * 成功响应契约不变，错误响应统一为 { error, code } 结构，并按上游错误语义映射
+ * 状态码（如限流 429、邮箱已注册 409、上游异常 502）：
  * - POST /register              注册（构造邮箱验证回调地址、已注册邮箱 409 判别）
  * - POST /login                 登录
  * - POST /logout                登出
@@ -12,27 +13,34 @@
  */
 import { Hono } from 'hono';
 import type { Context } from 'hono';
+import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { isAuthRetryableFetchError } from '@supabase/supabase-js';
 import { createClient } from '../lib/supabase/server.js';
+import { logAuthError, mapAuthError } from '../lib/supabase/auth-error.js';
+import type { AuthErrorLike } from '../lib/supabase/auth-error.js';
 
 const auth = new Hono();
 
 /**
- * 上游不可达（BFF → Supabase 网络故障）的统一提示。
- * 与「邮箱或密码错误」等凭证类错误严格区分。
- */
-const UPSTREAM_UNREACHABLE_MESSAGE = '认证服务暂时不可用，请稍后重试';
-
-/**
- * 上游不可达响应（502 Bad Gateway）。
+ * 认证错误的统一出口：先落结构化日志，再按映射结果返回响应。
  *
- * 当请求未能到达 Supabase（网络中断、DNS 失败、TLS 被重置等），auth-js 会抛出
- * AuthRetryableFetchError（status 恒为 0），这与 Supabase 服务端正常返回的
- * AuthApiError（如 invalid_credentials）本质不同。若一律按凭证错误处理，
- * 网络故障会被误报成 401「密码错误」，因此这里单独映射为 502。
+ * 之所以统一封装：各接口若各自拼状态码与文案，容易出现「所有错误都 400」
+ * 且不记录详情的问题；集中处理可保证错误码契约一致，并让上游错误在日志中可见。
+ *
+ * @param c Hono 请求上下文
+ * @param scope 出错环节（用于日志定位）
+ * @param error 原始错误，可能是 auth-js 错误或任意未知值
+ * @param fallbackStatus 无法识别错误时的兜底状态码
  */
-function upstreamUnreachable(c: Context) {
-  return c.json({ error: UPSTREAM_UNREACHABLE_MESSAGE, code: 'AUTH_UPSTREAM_UNREACHABLE' }, 502);
+function respondAuthError(
+  c: Context,
+  scope: string,
+  error: unknown,
+  fallbackStatus: ContentfulStatusCode,
+): Response {
+  logAuthError(scope, error);
+  const mapped = mapAuthError(error as AuthErrorLike, fallbackStatus);
+  return c.json({ error: mapped.message, code: mapped.code }, mapped.status);
 }
 
 /**
@@ -61,8 +69,8 @@ auth.post('/register', async (c) => {
   });
 
   if (error) {
-    if (isAuthRetryableFetchError(error)) return upstreamUnreachable(c);
-    return c.json({ error: error.message }, 400);
+    // 注册失败原因多样（邮箱已存在、限流、上游 500 邮件发送失败等），统一映射后再返回
+    return respondAuthError(c, 'register', error, 400);
   }
 
   // 已注册邮箱判别：开启邮箱确认的项目中，Supabase 对已注册邮箱不报错、不发邮件，
@@ -85,8 +93,7 @@ auth.post('/login', async (c) => {
   const { data, error } = await supabase.auth.signInWithPassword({ email, password });
 
   if (error) {
-    if (isAuthRetryableFetchError(error)) return upstreamUnreachable(c);
-    return c.json({ error: error.message }, 401);
+    return respondAuthError(c, 'login', error, 401);
   }
   return c.json({ user: data.user });
 });
@@ -97,7 +104,7 @@ auth.post('/logout', async (c) => {
   const { error } = await supabase.auth.signOut();
 
   if (error) {
-    return c.json({ error: error.message }, 500);
+    return respondAuthError(c, 'logout', error, 500);
   }
   return c.json({ success: true });
 });
@@ -110,8 +117,11 @@ auth.get('/me', async (c) => {
     error,
   } = await supabase.auth.getUser();
 
-  // 上游不可达与「未登录」语义不同：前者并非会话失效，不应让前端误判为登出
-  if (error && isAuthRetryableFetchError(error)) return upstreamUnreachable(c);
+  // 上游不可达与「未登录」语义不同：前者并非会话失效，不应让前端误判为登出。
+  // 仅对可重试的网络错误走统一映射（结果为 502），其余错误仍按未登录处理
+  if (error && isAuthRetryableFetchError(error)) {
+    return respondAuthError(c, 'me', error, 401);
+  }
 
   if (!user) {
     return c.json({ error: 'Unauthorized' }, 401);
@@ -137,19 +147,22 @@ auth.get('/callback', async (c) => {
     const supabase = await createClient(c);
     const { error } = await supabase.auth.exchangeCodeForSession(code);
     if (error) {
-      // 回调只能以 302 返回，无法用状态码区分，故用 param 标识上游不可达，
-      // 以便前端提示「链接过期」与「服务不可用」两种不同原因
-      if (isAuthRetryableFetchError(error)) {
-        target.searchParams.set('auth_error', UPSTREAM_UNREACHABLE_MESSAGE);
-        target.searchParams.set('auth_error_code', 'AUTH_UPSTREAM_UNREACHABLE');
-      } else {
-        target.searchParams.set('auth_error', error.message);
-      }
+      // 回调只能以 302 返回，无法用状态码区分，故把映射后的提示与业务码写入 param，
+      // 以便前端区分「链接过期」「服务不可用」「限流」等不同原因
+      logAuthError('callback', error);
+      const mapped = mapAuthError(error as AuthErrorLike, 400);
+      target.searchParams.set('auth_error', mapped.message);
+      target.searchParams.set('auth_error_code', mapped.code);
     }
   } else if (authError) {
-    target.searchParams.set('auth_error', authError);
+    // 原始英文原因只写日志，避免透传前端直接 toast；query 不带 Supabase 错误对象，
+    // 用 { message } 包装以复用结构化日志
+    logAuthError('callback-query', { message: authError });
+    target.searchParams.set('auth_error', '验证链接无效或已过期，请重新登录或重试');
+    target.searchParams.set('auth_error_code', 'EMAIL_VERIFICATION_FAILED');
   } else {
-    target.searchParams.set('auth_error', 'Missing code');
+    target.searchParams.set('auth_error', '验证链接缺少必要参数，请重新登录或重试');
+    target.searchParams.set('auth_error_code', 'EMAIL_VERIFICATION_FAILED');
   }
 
   // 重定向回前端：Hono 中通过 c.header 写入的 Set-Cookie 会随 c.redirect 一并返回，
@@ -176,10 +189,8 @@ auth.post('/resend-confirmation', async (c) => {
   });
 
   if (error) {
-    // 上游不可达与「邮箱已验证 / 用户不存在 / 频率限制」等业务失败区分开
-    if (isAuthRetryableFetchError(error)) return upstreamUnreachable(c);
-    // 常见失败：邮箱已验证 / 用户不存在 / 触发频率限制，错误信息原样返回供前端引导
-    return c.json({ error: error.message }, 400);
+    // 常见失败：邮箱已验证 / 用户不存在 / 触发频率限制，统一映射为可读提示
+    return respondAuthError(c, 'resend-confirmation', error, 400);
   }
   return c.json({ success: true });
 });
