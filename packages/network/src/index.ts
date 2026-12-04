@@ -26,6 +26,16 @@ export enum NetworkEventType {
   GameStarted = 'game_started',
   /** 对局结束 */
   GameEnded = 'game_ended',
+  /** 房间已解散（房主取消等待中的房间，连接随后被服务端关闭） */
+  RoomClosed = 'room_closed',
+  /** 再来一局状态变更（负载含重置后的房间状态 status，作为清盘信号） */
+  Rematch = 'rematch',
+  /** 访客已准备（负载含 userId） */
+  PlayerReady = 'player_ready',
+  /** 对方发起再来一局邀请（负载含发起者 fromUserId） */
+  RematchInvited = 'rematch_invited',
+  /** 再来一局邀请被拒绝（负载含拒绝者 byUserId） */
+  RematchDeclined = 'rematch_declined',
   /** 聊天消息（本轮预留） */
   ChatMessage = 'chat_message',
   /** 倒计时 tick（本轮预留） */
@@ -277,6 +287,21 @@ export class WebSocketNetworkService implements INetworkService {
       case 'game_end':
       case 'game_ended':
         this.emit(NetworkEventType.GameEnded, data);
+        break;
+      case 'room_closed':
+        this.emit(NetworkEventType.RoomClosed, data);
+        break;
+      case 'rematch':
+        this.emit(NetworkEventType.Rematch, data);
+        break;
+      case 'player_ready':
+        this.emit(NetworkEventType.PlayerReady, data);
+        break;
+      case 'rematch_invited':
+        this.emit(NetworkEventType.RematchInvited, data);
+        break;
+      case 'rematch_declined':
+        this.emit(NetworkEventType.RematchDeclined, data);
         break;
       case 'ping':
         this.socket?.send(JSON.stringify({ type: 'pong' }));

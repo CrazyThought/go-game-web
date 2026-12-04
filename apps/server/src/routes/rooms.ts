@@ -11,6 +11,11 @@
  * - player_joined  有玩家加入/重连
  * - player_left    有玩家离开（断线超时后广播）
  * - game_end       对局结束（含 result / winner / reason）
+ * - room_closed    房间已解散（房主取消等待房间），随后连接被服务端关闭
+ * - rematch        再来一局（清盘信号：同意邀请后置 playing，或对手离线时重新开放为 waiting）
+ * - player_ready   访客已准备（房主据此解禁「开始棋局」）
+ * - rematch_invited 对方发起再来一局邀请（含发起者 fromUserId）
+ * - rematch_declined 再来一局邀请被拒绝（含拒绝者 byUserId）
  * - chat           预留类型，本轮不实现业务逻辑
  * - clock          预留类型，本轮不实现业务逻辑
  */
@@ -27,7 +32,9 @@ import {
   addConnection,
   broadcast,
   cancelGrace,
+  closeRoom,
   findConnection,
+  getConnections,
   hasOtherConnection,
   removeConnection,
   scheduleGrace,
@@ -65,8 +72,12 @@ interface RoomRow {
   board_size: number;
   status: RoomStatus;
   host_color: 'black' | 'white';
-  /** 是否在对手加入后自动开始对局；false 表示等待房主手动调用 start 接口开局 */
+  /** 是否在访客准备后自动开始对局；false 表示等待房主手动调用 start 接口开局 */
   auto_start: boolean;
+  /** 访客是否已准备：访客显式点「准备」后置 true，房主才能开始对局 */
+  guest_ready: boolean;
+  /** 再来一局邀请的发起者 id；null 表示当前没有待处理的邀请 */
+  rematch_requested_by: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -90,6 +101,23 @@ interface RoomSession {
   roomId: string;
   myColor: StoneColor;
   room: RoomRow;
+}
+
+/**
+ * 房间成员信息（snapshot.players 的元素），供前端成员卡片展示。
+ * color 与 WS 协议保持一致使用字面量，避免前端引入引擎枚举。
+ */
+interface RoomPlayer {
+  /** 用户 id */
+  id: string;
+  /** 昵称；profiles 缺失时回退为「匿名玩家」 */
+  username: string;
+  /** 执子颜色 */
+  color: 'black' | 'white';
+  /** 是否为房主 */
+  isHost: boolean;
+  /** 当前是否有 WebSocket 连接（以 BFF 连接池为准） */
+  online: boolean;
 }
 
 /** 向 Hono 上下文注册 rooms 模块的会话变量，供类型安全的 set/get 使用 */
@@ -125,6 +153,49 @@ function colorOfUser(room: RoomRow, userId: string): StoneColor | null {
     return hostIsBlack ? StoneColor.White : StoneColor.Black;
   }
   return null;
+}
+
+/** 把引擎 StoneColor 归一为 WS 协议中的颜色字面量 */
+function colorLiteral(color: StoneColor): 'black' | 'white' {
+  return color === StoneColor.Black ? 'black' : 'white';
+}
+
+/**
+ * 构造 WS 快照中的房间成员列表：房主恒有一项，已加入的访客存在时追加一项。
+ *
+ * @param room 房间行（host_color 决定房主执子，访客取其相反色）
+ * @param usernameById profiles 一次 in() 查询得到的「用户 id → 昵称」映射
+ * @param onlineUserIds 当前连接池中的在线用户 id 集合
+ * @returns 供 snapshot.players 使用的成员列表
+ */
+function buildRoomPlayers(
+  room: RoomRow,
+  usernameById: Map<string, string>,
+  onlineUserIds: Set<string>,
+): RoomPlayer[] {
+  const players: RoomPlayer[] = [
+    {
+      id: room.host_id,
+      username: usernameById.get(room.host_id) ?? '匿名玩家',
+      color: room.host_color,
+      isHost: true,
+      online: onlineUserIds.has(room.host_id),
+    },
+  ];
+
+  if (room.guest_id) {
+    // 访客颜色与落子/鉴权口径保持一致，统一复用 colorOfUser（此处 guest_id 必非空，返回值非 null）
+    const guestColor = colorOfUser(room, room.guest_id) ?? StoneColor.White;
+    players.push({
+      id: room.guest_id,
+      username: usernameById.get(room.guest_id) ?? '匿名玩家',
+      color: colorLiteral(guestColor),
+      isHost: false,
+      online: onlineUserIds.has(room.guest_id),
+    });
+  }
+
+  return players;
 }
 
 /** 从房间推导黑白双方的玩家 id（host_color 决定 host 执黑或执白，guest 恒为相反色） */
@@ -272,6 +343,38 @@ async function handleDisconnectTimeout(
   broadcast(roomId, { type: 'game_end', winner: null, result: '对局中断', reason: 'disconnect' });
 }
 
+/**
+ * 等待阶段访客断线时释放座位（清空 guest_id）。
+ *
+ * 与 REST 离房语义保持一致：访客关闭页面后房间应回到「等待对手加入」，
+ * 否则房主可能对着已离线的空位直接开局。仅在房间仍为 waiting 且断线者正是
+ * 当前 guest 时生效；异常只记录日志，不影响 WebSocket 关闭流程。
+ *
+ * @param roomId 房间 id
+ * @param userId 断线的用户 id
+ */
+async function releaseWaitingSeatIfGuest(roomId: string, userId: string): Promise<void> {
+  try {
+    const admin = (await createAdminClient()) as SupabaseClient;
+    // 以库中最新的 status / guest_id 判断，避免使用建连时的房间快照造成误释放
+    const { data } = await admin.from('rooms').select('status, guest_id').eq('id', roomId).single();
+    if (!data || data.status !== 'waiting' || data.guest_id !== userId) return;
+
+    // 带上 guest_id 条件作为乐观锁，避免并发下清掉新加入者的座位；
+    // 座位与准备状态一并清空，否则新访客加入前房间会残留「已准备」的假象
+    const { error } = await admin
+      .from('rooms')
+      .update({ guest_id: null, guest_ready: false })
+      .eq('id', roomId)
+      .eq('guest_id', userId);
+    if (error) {
+      console.error('[rooms] 断线释放访客座位失败:', error);
+    }
+  } catch (err) {
+    console.error('[rooms] 断线释放访客座位异常:', err);
+  }
+}
+
 const rooms = new Hono();
 
 /** 房间列表：仅返回 waiting 公开房间，并批量附带房主 username */
@@ -313,8 +416,14 @@ rooms.get('/', async (c) => {
 });
 
 /**
- * 创建房间：校验登录与棋盘大小，host 默认执黑。
+ * 创建房间（幂等）：校验登录与棋盘大小，host 默认执黑。
  * 可选 auto_start 控制开局时机：true 表示对手加入即开局，缺省/false 表示等待房主手动开始。
+ *
+ * 同一房主最多保留一个 waiting 房间，采用「查 → 插 → 冲突回查」三段式：
+ * 1. 先查该房主已有的 waiting 房间：重复点击/刷新等普通重复提交直接复用，避免大厅出现多个等待房间；
+ * 2. 未命中才真正 insert；
+ * 3. 若 insert 命中唯一索引（23505，说明并发请求已先插入），回查一次并返回该房间，
+ *    让并发场景与普通重复点击的表现一致，同时兼容数据库层的唯一约束兜底。
  */
 rooms.post('/', async (c) => {
   const userId = await requireUser(c);
@@ -326,6 +435,24 @@ rooms.post('/', async (c) => {
   }
 
   const supabase = await createClient(c);
+
+  // 第一段：查已有 waiting 房间（按创建时间倒序，保证返回最新一条）
+  const { data: existing, error: queryErr } = await supabase
+    .from('rooms')
+    .select('*')
+    .eq('host_id', userId)
+    .eq('status', 'waiting')
+    .order('created_at', { ascending: false })
+    .limit(1);
+
+  if (queryErr) {
+    return c.json({ error: queryErr.message }, 500);
+  }
+  if (existing && existing.length > 0) {
+    return c.json({ room: existing[0], reused: true });
+  }
+
+  // 第二段：无等待房间才插入
   const { data, error } = await supabase
     .from('rooms')
     .insert({
@@ -340,9 +467,22 @@ rooms.post('/', async (c) => {
     .single();
 
   if (error) {
+    // 第三段：唯一索引冲突（23505）代表并发请求已先插入，回查并复用，避免把并发暴露为用户错误
+    if (error.code === '23505') {
+      const { data: concurrent } = await supabase
+        .from('rooms')
+        .select('*')
+        .eq('host_id', userId)
+        .eq('status', 'waiting')
+        .order('created_at', { ascending: false })
+        .limit(1);
+      if (concurrent && concurrent.length > 0) {
+        return c.json({ room: concurrent[0], reused: true });
+      }
+    }
     return c.json({ error: error.message }, 500);
   }
-  return c.json({ room: data });
+  return c.json({ room: data, reused: false });
 });
 
 /** 房间详情：房间信息 + 按 step 升序的落子列表 */
@@ -396,14 +536,13 @@ rooms.post('/:id/join', async (c) => {
   // 加入者此刻还不是 guest，RLS 的 UPDATE 策略（uid = host_id 或 guest_id）会拒绝
   // 其写入，故此处使用 service_role 特权客户端；同时用「等待中且无客」作乐观锁防止并发加入
   //
-  // 按 auto_start 分流目标状态：开启自动开局的房间保持原有「加入即开局」体验；
-  // 未开启时仅占位 guest_id、房间仍为 waiting，由房主调用 /start 决定真正开局时机，
-  // 这样房主可以在对手加入后再选择开始，而不是被动被拉入对局。
-  const nextStatus: RoomStatus = room.auto_start ? 'playing' : 'waiting';
+  // auto_start 语义已调整为「访客准备后自动开局」：加入时统一保持 waiting 并标记未准备，
+  // 真正开局由访客调用 /ready（自动开局房间在准备成功时置 playing）或房主调用 /start 触发，
+  // 这样房主不会在对手刚进房、尚未准备时就被动进入对局。
   const admin = (await createAdminClient()) as SupabaseClient;
   const { data: updated, error: updateErr } = await admin
     .from('rooms')
-    .update({ guest_id: userId, status: nextStatus })
+    .update({ guest_id: userId, guest_ready: false, status: 'waiting' })
     .eq('id', id)
     .eq('status', 'waiting')
     .is('guest_id', null)
@@ -413,17 +552,95 @@ rooms.post('/:id/join', async (c) => {
     return c.json({ error: '加入失败，房间可能已被他人加入' }, 409);
   }
 
-  // 广播附带房间最新状态与加入者：前端按 status 区分「对手已加入但待开局（waiting）」
-  // 与「已自动开局（playing）」，无需额外再发 game_started
-  broadcast(id, { type: 'player_joined', userId, guestId: userId, status: nextStatus });
+  // 广播附带加入者昵称与执子颜色：前端成员卡片据此直接渲染，无需再额外请求 profile。
+  // 昵称查询失败时降级为「匿名玩家」，不影响加入流程本身。
+  const { data: profile } = await supabase
+    .from('profiles')
+    .select('username')
+    .eq('id', userId)
+    .maybeSingle();
+  const username = (profile as { username?: string } | null)?.username ?? '匿名玩家';
+
+  // 加入者此时已写入 guest_id，colorOfUser 必返回非空；?? 仅用于满足类型收窄
+  const guestColor = colorOfUser(updated as RoomRow, userId) ?? StoneColor.White;
+
+  // 广播附带房间最新状态与加入者：加入后恒为 waiting（访客尚未准备），
+  // 前端据此展示「对手已加入，等待其准备」，开局通知由 /ready 或 /start 单独发出
+  broadcast(id, {
+    type: 'player_joined',
+    userId,
+    guestId: userId,
+    status: 'waiting',
+    username,
+    color: colorLiteral(guestColor),
+  });
   return c.json({ room: updated });
 });
 
 /**
- * 手动开局：仅房主可在已有对手的等待房间中触发对局开始。
+ * 访客准备：等待阶段的访客显式声明「可以开局」，房主的「开始棋局」据此解禁。
  *
- * 之所以限定房主：开局时机属于房主的房间控制权，访客只能等待；
+ * 仅对访客生效（D1）：房主通过「开始」表达就绪，无需再额外点一次准备。
+ * auto_start 房间在准备成功后直接开局（auto_start 语义由「加入即开局」调整为「准备后自动开局」），
+ * 其余房间保持 waiting，由房主稍后调用 /start 手动开局。
+ */
+rooms.post('/:id/ready', async (c) => {
+  const userId = await requireUser(c);
+  if (typeof userId !== 'string') return userId;
+
+  const id = c.req.param('id');
+  const supabase = await createClient(c);
+
+  const { data: roomData, error: roomErr } = await supabase
+    .from('rooms')
+    .select('*')
+    .eq('id', id)
+    .single();
+  if (roomErr || !roomData) {
+    return c.json({ error: '房间不存在' }, 404);
+  }
+  const room = roomData as RoomRow;
+
+  if (room.status !== 'waiting') {
+    return c.json({ error: '对局已开始或已结束' }, 409);
+  }
+  // 只有已占座的访客才能准备；房主无需准备（其「开始」即就绪）
+  if (room.guest_id !== userId) {
+    return c.json({ error: '仅访客可准备' }, 403);
+  }
+
+  // 自动开局房间在准备的同时直接置为 playing，省去房主再点一次「开始」；
+  // 访客已是房间参与者，UPDATE 策略允许其写入，故使用用户态客户端
+  const patch: Partial<RoomRow> = { guest_ready: true };
+  if (room.auto_start) {
+    patch.status = 'playing';
+  }
+
+  const { data: updated, error: updateErr } = await supabase
+    .from('rooms')
+    .update(patch)
+    .eq('id', id)
+    .select()
+    .single();
+  if (updateErr) {
+    return c.json({ error: updateErr.message }, 500);
+  }
+
+  // 先广播准备事件让房主解禁「开始棋局」；自动开局房间再补一条开局事件
+  broadcast(id, { type: 'player_ready', userId });
+  if (room.auto_start) {
+    broadcast(id, { type: 'game_started', roomId: id });
+  }
+  return c.json({ room: updated });
+});
+
+/**
+ * 手动开局：仅房主可在「访客已准备且在线」的等待房间中触发对局开始。
+ *
+ * 之所以限定房主：开局时机属于房主的房间控制权，访客只能准备与等待；
  * 且若允许访客开局，会出现「房主还没准备好就被拉入对局」的体验问题。
+ * 三重校验（空位 / 未准备 / 已离线）分别给出不同文案，避免把「对手掉线」
+ * 误提示为「尚未准备」，方便前端给出准确引导。
  */
 rooms.post('/:id/start', async (c) => {
   const userId = await requireUser(c);
@@ -451,6 +668,16 @@ rooms.post('/:id/start', async (c) => {
   if (!room.guest_id) {
     return c.json({ error: '对手尚未加入' }, 409);
   }
+  const guestId = room.guest_id;
+  if (!room.guest_ready) {
+    return c.json({ error: '对手尚未准备' }, 409);
+  }
+  // 在线判定一律以 WS 连接池为准（D5）：座位字段无法反映「关标签页」这类断线，
+  // 只有持有实时连接的对手才能被拉入对局，避免对幽灵座位开局
+  const guestOnline = getConnections(id).some((conn) => conn.userId === guestId);
+  if (!guestOnline) {
+    return c.json({ error: '对手已离线' }, 409);
+  }
 
   // status 由 waiting → playing，房主是房间参与者，UPDATE 策略允许其写入，故用用户态客户端
   const { data: updated, error: updateErr } = await supabase
@@ -466,6 +693,212 @@ rooms.post('/:id/start', async (c) => {
   // 双方均需收到开局通知：房主据此结束等待态，访客据此离开「等待房主开始」页面
   broadcast(id, { type: 'game_started', roomId: id });
   return c.json({ room: updated });
+});
+
+/**
+ * 发起再来一局邀请（终局后房主与访客均可发起）。
+ *
+ * 双方合意模型：本接口只负责「邀请」，真正重开发生在对方 /accept，
+ * 因此单方点击不会再强制把离线对手拉进新局。
+ *
+ * - 对手在线：把发起者写入 rematch_requested_by（落库以便刷新后恢复，D2），
+ *   广播 rematch_invited，等待对方同意或拒绝；
+ * - 对手离线：房主侧把房间重新开放（清空落子与访客座位，回到 waiting），
+ *   访客侧由于房间归属无法转移（D4），直接 409 引导返回大厅。
+ */
+rooms.post('/:id/rematch/request', async (c) => {
+  const userId = await requireUser(c);
+  if (typeof userId !== 'string') return userId;
+
+  const id = c.req.param('id');
+  const supabase = await createClient(c);
+
+  const { data: roomData, error: roomErr } = await supabase
+    .from('rooms')
+    .select('*')
+    .eq('id', id)
+    .single();
+  if (roomErr || !roomData) {
+    return c.json({ error: '房间不存在' }, 404);
+  }
+  const room = roomData as RoomRow;
+
+  // 仅房间参与者（房主或访客）可发起
+  if (!colorOfUser(room, userId)) {
+    return c.json({ error: '非本房间参与者' }, 403);
+  }
+  // 仅终局（finished / aborted）可邀请，进行中或等待中的房间不允许清盘
+  if (room.status !== 'finished' && room.status !== 'aborted') {
+    return c.json({ error: '对局尚未结束' }, 409);
+  }
+
+  const isHost = room.host_id === userId;
+  // 房主与访客互为对手；房主发起时对手可能已离席（guest_id 为 null）
+  const opponentId = isHost ? room.guest_id : room.host_id;
+  // 在线判定一律以 WS 连接池为准（D5）：座位字段无法反映「关标签页」这类断线
+  const opponentOnline =
+    opponentId !== null && getConnections(id).some((conn) => conn.userId === opponentId);
+
+  // 邀请与重开属于房间管理动作，用 service_role 避免依赖 RLS 对房间更新的策略细节
+  const admin = (await createAdminClient()) as SupabaseClient;
+
+  if (opponentId && opponentOnline) {
+    const { error: updateErr } = await admin
+      .from('rooms')
+      .update({ rematch_requested_by: userId })
+      .eq('id', id);
+    if (updateErr) {
+      return c.json({ error: updateErr.message }, 500);
+    }
+    // 由对方界面弹出「同意 / 拒绝」，fromUserId 供其区分是房主还是访客发起
+    broadcast(id, { type: 'rematch_invited', fromUserId: userId });
+    return c.json({ success: true });
+  }
+
+  // 对手已离线：访客没有可重开的房间（host_id 不可转移），只能返回大厅
+  if (!isHost) {
+    return c.json({ error: '房主已离开，请返回大厅' }, 409);
+  }
+
+  // 房主重开：删除落子让新一局从空盘开始，并清空访客座位与准备状态，避免把离线幽灵带回新局
+  const { error: delErr } = await admin.from('moves').delete().eq('room_id', id);
+  if (delErr) {
+    return c.json({ error: delErr.message }, 500);
+  }
+
+  const { data: updated, error: updateErr } = await admin
+    .from('rooms')
+    .update({
+      guest_id: null,
+      guest_ready: false,
+      rematch_requested_by: null,
+      status: 'waiting',
+    })
+    .eq('id', id)
+    .select()
+    .single();
+  if (updateErr) {
+    return c.json({ error: updateErr.message }, 500);
+  }
+
+  // reopened 标记让前端区分「清空座位重新开放」与普通重开；房间随后重新出现在大厅供新对手加入
+  broadcast(id, { type: 'rematch', status: 'waiting', reopened: true });
+  return c.json({ room: updated, reopened: true });
+});
+
+/**
+ * 同意再来一局邀请：仅被邀请方可调用。
+ *
+ * 同意即视为双方愿开始新对局（D3），不再要求二次准备：
+ * 复核发起者仍在线后删除落子、撤销邀请并直接置 playing，广播清盘与开局事件。
+ */
+rooms.post('/:id/rematch/accept', async (c) => {
+  const userId = await requireUser(c);
+  if (typeof userId !== 'string') return userId;
+
+  const id = c.req.param('id');
+  const supabase = await createClient(c);
+
+  const { data: roomData, error: roomErr } = await supabase
+    .from('rooms')
+    .select('*')
+    .eq('id', id)
+    .single();
+  if (roomErr || !roomData) {
+    return c.json({ error: '房间不存在' }, 404);
+  }
+  const room = roomData as RoomRow;
+
+  if (!colorOfUser(room, userId)) {
+    return c.json({ error: '非本房间参与者' }, 403);
+  }
+
+  const inviterId = room.rematch_requested_by;
+  // 邀请必须存在且不能由发起者自己同意（否则等于单方强制重开）
+  if (!inviterId || inviterId === userId) {
+    return c.json({ error: '没有待处理的邀请' }, 409);
+  }
+
+  const admin = (await createAdminClient()) as SupabaseClient;
+
+  // 复核发起者仍在连接池中：对方可能已关闭页面，不能把离线玩家拉进新局
+  const inviterOnline = getConnections(id).some((conn) => conn.userId === inviterId);
+  if (!inviterOnline) {
+    // 撤销失效邀请，避免双方界面一直停留在「等待对方同意」
+    const { error: clearErr } = await admin
+      .from('rooms')
+      .update({ rematch_requested_by: null })
+      .eq('id', id);
+    if (clearErr) {
+      console.error('[rooms] 撤销失效再来一局邀请失败:', clearErr);
+    }
+    return c.json({ error: '对方已离开' }, 409);
+  }
+
+  // 清空落子让棋盘归零；rematch 广播作为前端清盘信号
+  const { error: delErr } = await admin.from('moves').delete().eq('room_id', id);
+  if (delErr) {
+    return c.json({ error: delErr.message }, 500);
+  }
+
+  const { data: updated, error: updateErr } = await admin
+    .from('rooms')
+    .update({ rematch_requested_by: null, status: 'playing' })
+    .eq('id', id)
+    .select()
+    .single();
+  if (updateErr) {
+    return c.json({ error: updateErr.message }, 500);
+  }
+
+  broadcast(id, { type: 'rematch', status: 'playing' });
+  broadcast(id, { type: 'game_started', roomId: id });
+  return c.json({ room: updated });
+});
+
+/**
+ * 拒绝再来一局邀请：仅被邀请方可调用。
+ *
+ * 撤销邀请并广播 rematch_declined，双方留在终局面板，可再次发起邀请。
+ */
+rooms.post('/:id/rematch/decline', async (c) => {
+  const userId = await requireUser(c);
+  if (typeof userId !== 'string') return userId;
+
+  const id = c.req.param('id');
+  const supabase = await createClient(c);
+
+  const { data: roomData, error: roomErr } = await supabase
+    .from('rooms')
+    .select('*')
+    .eq('id', id)
+    .single();
+  if (roomErr || !roomData) {
+    return c.json({ error: '房间不存在' }, 404);
+  }
+  const room = roomData as RoomRow;
+
+  if (!colorOfUser(room, userId)) {
+    return c.json({ error: '非本房间参与者' }, 403);
+  }
+
+  const inviterId = room.rematch_requested_by;
+  // 只有被邀请方可以拒绝；无邀请或邀请由自己发起时视为无效操作
+  if (!inviterId || inviterId === userId) {
+    return c.json({ error: '没有待处理的邀请' }, 409);
+  }
+
+  const admin = (await createAdminClient()) as SupabaseClient;
+  const { error: updateErr } = await admin
+    .from('rooms')
+    .update({ rematch_requested_by: null })
+    .eq('id', id);
+  if (updateErr) {
+    return c.json({ error: updateErr.message }, 500);
+  }
+
+  broadcast(id, { type: 'rematch_declined', byUserId: userId });
+  return c.json({ success: true });
 });
 
 /**
@@ -495,20 +928,25 @@ rooms.post('/:id/leave', async (c) => {
   // 访客离开只清空 guest_id 并保持 waiting，让房主回到「等待对手加入」、房间继续对大厅可见
   if (room.status === 'waiting') {
     if (room.host_id === userId) {
+      // 先广播解散通知，让仍在等待页的对方能收到提示；随后再删除房间并关闭该房间所有连接
+      broadcast(id, { type: 'room_closed', reason: 'host_cancelled' });
       const { error: delErr } = await supabase.from('rooms').delete().eq('id', id);
       if (delErr) {
         return c.json({ error: delErr.message }, 500);
       }
+      // 删除成功后关闭连接并清理连接池 / 宽限定时器（closeRoom 内置 try/catch，不会中断响应）
+      closeRoom(id);
       return c.json({ success: true });
     }
 
     if (room.guest_id === userId) {
       // 清空 guest_id 是「把房间恢复为可加入」的管理性写入，用 service_role 避免
-      // 依赖 RLS 对「访客自我移除」这类特殊更新的策略细节；状态保持 waiting
+      // 依赖 RLS 对「访客自我移除」这类特殊更新的策略细节；状态保持 waiting。
+      // guest_ready 必须一并清空，否则新访客加入前房间会残留「已准备」状态
       const admin = (await createAdminClient()) as SupabaseClient;
       const { error: updateErr } = await admin
         .from('rooms')
-        .update({ guest_id: null })
+        .update({ guest_id: null, guest_ready: false })
         .eq('id', id);
       if (updateErr) {
         return c.json({ error: updateErr.message }, 500);
@@ -553,6 +991,20 @@ rooms.post('/:id/leave', async (c) => {
       { result: 'resign', winnerColor: opponentColor, text: `${opponentName}中盘胜` },
       'leave',
     );
+
+    // 结算完成（rooms.status 已为 finished）后再清空离席者座位，避免终局面板或下一局出现幽灵座位。
+    // 房主离席保留 host_id：房间归属始终跟随房主、不因离席转移（避免引入房间过户）；
+    // 仅访客离席时清空 guest_id 与准备状态。此处不再广播额外事件，player_left 已在结算前发出。
+    if (room.guest_id === userId) {
+      const admin = (await createAdminClient()) as SupabaseClient;
+      const { error: clearErr } = await admin
+        .from('rooms')
+        .update({ guest_id: null, guest_ready: false })
+        .eq('id', id);
+      if (clearErr) {
+        console.error('[rooms] 清理离席访客座位失败:', clearErr);
+      }
+    }
     return c.json({ success: true });
   }
 
@@ -740,6 +1192,23 @@ rooms.get(
       }
     }
 
+    // 成员昵称：与大厅列表同口径，一次 in() 查询房主与访客的 profiles，避免 N+1。
+    // 查询失败不阻断建连，username 缺失时由 buildRoomPlayers 回退为「匿名玩家」。
+    const usernameById = new Map<string, string>();
+    const memberIds = [room.host_id, room.guest_id].filter((id): id is string => Boolean(id));
+    try {
+      const supabase = await createClient(c);
+      const { data: profilesData } = await supabase
+        .from('profiles')
+        .select('id, username')
+        .in('id', memberIds);
+      for (const p of (profilesData ?? []) as { id: string; username: string }[]) {
+        usernameById.set(p.id, p.username);
+      }
+    } catch {
+      // profiles 查询失败时保持空映射，成员昵称统一降级为「匿名玩家」
+    }
+
     return {
       onOpen(_evt, ws) {
         const conn: RoomConnection = {
@@ -753,6 +1222,10 @@ rooms.get(
         cancelGrace(roomId, userId);
         addConnection(roomId, conn);
 
+        // online 必须在注册当前连接后再计算，否则首个建连的玩家会被误判为「未连接」
+        const onlineUserIds = new Set(getConnections(roomId).map((item) => item.userId));
+        const players = buildRoomPlayers(room, usernameById, onlineUserIds);
+
         ws.send(
           JSON.stringify({
             type: 'snapshot',
@@ -760,6 +1233,7 @@ rooms.get(
             moves: newMoves,
             myColor: conn.color,
             status: room.status,
+            players,
           }),
         );
       },
@@ -785,6 +1259,11 @@ rooms.get(
         // 无法反映此后由 waiting 变为 playing 的情况，故不在本处做状态判断）；
         // 期间重连会由 onOpen 取消；超时由 handleDisconnectTimeout 查库二次校验状态
         if (!hasOtherConnection(roomId, userId)) {
+          // 该用户已无其他在线连接：先广播 player_left，让房间内成员卡片立即更新在线状态
+          //（终局后离房不会走 REST leave，只能依赖此处；取消宽限后仍会执行本分支）
+          broadcast(roomId, { type: 'player_left', userId });
+          // 等待阶段访客断线时释放座位，避免房主对空位开局
+          void releaseWaitingSeatIfGuest(roomId, userId);
           scheduleGrace(roomId, userId, () => {
             void handleDisconnectTimeout(roomId, userId, conn.color);
           });

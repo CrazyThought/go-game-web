@@ -15,6 +15,7 @@
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
 import { useAuthStore } from './authStore';
+import { useUIStore } from './uiStore';
 
 /** BFF REST 返回的房间行结构（与 RoomSnapshot.room 的数据库形态一致） */
 export interface RoomRow {
@@ -27,6 +28,8 @@ export interface RoomRow {
   host_username?: string | null;
   /** 是否在对手加入后自动开始对局（false/缺省表示需房主手动开始） */
   auto_start?: boolean;
+  /** 访客是否已点击准备（服务端 room 行字段；未准备时房主不能开始） */
+  guest_ready?: boolean;
 }
 
 /** 等待房间状态轮询间隔（毫秒），与大厅原有语义保持一致 */
@@ -34,6 +37,7 @@ const POLL_INTERVAL_MS = 2500;
 
 export const useOnlineRoomStore = defineStore('onlineRoom', () => {
   const authStore = useAuthStore();
+  const uiStore = useUIStore();
 
   /** 当前用户自己的等待房间；为 null 表示没有等待中的房间 */
   const waitingRoom = ref<RoomRow | null>(null);
@@ -92,6 +96,8 @@ export const useOnlineRoomStore = defineStore('onlineRoom', () => {
       if (!res.ok) {
         // 404 表示房间已不存在（被取消或清理）：仅在仍是同一房间时清空，避免过期响应误伤新房间
         if (res.status === 404 && waitingRoom.value?.id === roomId) {
+          // 先提示再清空：全局浮框会随房间状态一起消失，需要让用户知道是房间过期而非误操作
+          uiStore.toast('等待房间已过期，请重新创建', 'info');
           clearWaitingRoom();
         }
         return;

@@ -92,7 +92,8 @@ async function enterRoom(room: RoomRow): Promise<void> {
   // 已在对局页：不重复导航（router.push 到当前路由不会重新挂载），
   // 由 GameView 的 watch 感知 activeRoomId 变化后自行建连
   if (route.path === '/game') return;
-  void router.push('/game');
+  // URL 带 room 参数：便于刷新对局页时据此恢复联机状态
+  void router.push({ path: '/game', query: { room: room.id } });
 }
 
 /** 判断当前是否已停留在同一房间的对局页（此时不应重复初始化，否则会重置棋盘） */
@@ -114,6 +115,11 @@ async function handleEnter(): Promise<void> {
  * 成功后由轮询感知 playing 并触发一次性进入事件，本组件无需自行跳转。
  */
 async function handleStartGame(): Promise<void> {
+  // 防守：对手未准备时服务端会 409，这里提前拦截避免无谓请求
+  if (!roomStore.waitingRoom?.guest_ready) {
+    uiStore.toast('对手尚未准备', 'info');
+    return;
+  }
   if (starting.value) return;
   starting.value = true;
   try {
@@ -177,14 +183,20 @@ onMounted(async () => {
         <span class="text-xs font-medium text-stone-500">{{ boardSizeLabel }}</span>
       </div>
       <p class="text-xs text-stone-500 mb-3">
-        {{ roomStore.waitingRoom.guest_id ? '对手已加入' : '等待对手加入…' }}
+        {{
+          roomStore.waitingRoom.guest_id
+            ? roomStore.waitingRoom.guest_ready
+              ? '对手已准备，可以开始'
+              : '对手已加入，等待准备'
+            : '等待对手加入…'
+        }}
       </p>
 
-      <!-- 对手已加入但房间仍未开局：房主可手动开始（自动开始模式下轮询会直接接管跳转） -->
+      <!-- 对手已准备后才允许开始：未准备时服务端会拒绝，按钮保持禁用并给出提示 -->
       <button
         v-if="roomStore.waitingRoom.guest_id && roomStore.waitingRoom.status === 'waiting'"
         class="btn-start mb-2 w-full"
-        :disabled="starting"
+        :disabled="starting || !roomStore.waitingRoom.guest_ready"
         @click="handleStartGame"
       >
         {{ starting ? '开始中…' : '开始棋局' }}

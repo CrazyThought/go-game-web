@@ -98,6 +98,41 @@ export function broadcast(roomId: string, message: unknown): void {
   }
 }
 
+/**
+ * 关闭房间内的全部连接，并清理该房间的连接池与断线宽限状态。
+ *
+ * 用于房间被解散 / 删除的场景：先让每个客户端收到带关闭码的关闭帧，
+ * 再主动清空连接集合，使后续 onClose 中的 findConnection 返回 undefined 而提前返回，
+ * 避免重复广播；同时清理该房间遗留的宽限定器，防止房间已不存在时仍触发超时处理。
+ *
+ * @param roomId 房间 id
+ * @param code WebSocket 关闭码，默认 4001（房间已解散）
+ * @param reason 关闭原因文案，默认 'room closed'
+ */
+export function closeRoom(roomId: string, code = 4001, reason = 'room closed'): void {
+  const set = roomConnections.get(roomId);
+  if (set) {
+    for (const conn of set) {
+      try {
+        conn.ws.close(code, reason);
+      } catch {
+        // 连接可能已处于关闭流程中，忽略异常，统一由下方清理兜底
+      }
+    }
+    set.clear();
+    roomConnections.delete(roomId);
+  }
+
+  // 宽限定器的 key 形如 `${roomId}:${userId}`，按前缀遍历清理该房间的全部定时器
+  const prefix = `${roomId}:`;
+  for (const [key, timer] of graceTimers) {
+    if (key.startsWith(prefix)) {
+      clearTimeout(timer);
+      graceTimers.delete(key);
+    }
+  }
+}
+
 /** 更新连接的心跳时间戳（收到 pong 时调用） */
 export function touch(conn: RoomConnection): void {
   conn.lastPongAt = Date.now();

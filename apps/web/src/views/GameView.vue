@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue';
 import { storeToRefs } from 'pinia';
-import { useRouter } from 'vue-router';
+import { useRoute, useRouter } from 'vue-router';
 import { GoBoard, GameInfo, BoardSizeSelector, GameControls, ReplayControls } from '@go-game/ui';
+import { BoardSize, StoneColor } from '@go-game/core';
 import { useGameStore } from '../stores/gameStore';
 import { useUIStore } from '../stores/uiStore';
 import { useOnlineGameStore } from '../stores/onlineGameStore';
+import type { RoomInfo } from '../stores/onlineGameStore';
+import { useAuthStore } from '../stores/authStore';
 import { useGame } from '../composables/useGame';
 import { useStorage } from '../composables/useStorage';
 import { useKeyboard } from '../composables/useKeyboard';
@@ -18,6 +21,7 @@ import GameOverModal from '../components/modals/GameOverModal.vue';
 import NewGameConfirm from '../components/modals/NewGameConfirm.vue';
 import ExitConfirmModal from '../components/modals/ExitConfirmModal.vue';
 import MobileControlsSheet from '../components/game/MobileControlsSheet.vue';
+import BaseModal from '../components/BaseModal.vue';
 
 useKeyboard();
 
@@ -26,6 +30,7 @@ const isMobile = useMediaQuery('(max-width: 1023px)');
 
 const gameStore = useGameStore();
 const uiStore = useUIStore();
+const authStore = useAuthStore();
 const {
   handlePlaceStone: placeStoneLocal,
   handleUndo,
@@ -48,7 +53,54 @@ const {
   resultText: onlineResultText,
   // 当前房间是否已有对手（等待态文案据此区分「等待对手加入」与「等待开局」）
   hasGuest: onlineHasGuest,
+  // 对局成员列表（由 onlineGameStore 根据快照/加入/离开事件维护）
+  players: onlinePlayers,
+  // 房主解散房间的提示文案（非空即渲染解散弹窗）
+  roomClosedMessage: onlineRoomClosedMessage,
+  // 当前用户是否为房主（决定退出策略与「再来一局/开始棋局」按钮可见性）
+  isHost: onlineIsHost,
+  // 访客是否已准备（房主「开始棋局」的可用条件；访客侧据此切换「准备/已准备」）
+  isGuestReady: onlineIsGuestReady,
+  // 再来一局邀请发起者 id（null 表示无待处理邀请，用于终局面板三态渲染）
+  rematchRequestedBy: onlineRematchRequestedBy,
+  // 当前房间行（终局「再来一局」按钮展示棋盘规格用）
+  roomInfo: onlineRoomInfo,
 } = storeToRefs(online);
+
+// 各请求独立的提交中标记：请求期间禁用对应按钮，防止重复提交
+const readyLoading = ref(false);
+const startLoading = ref(false);
+const rematchLoading = ref(false);
+const rematchAcceptLoading = ref(false);
+const rematchDeclineLoading = ref(false);
+
+// 当前用户 id：用于判定再来一局邀请归属（自己发起 / 对方发起）
+const currentUserId = computed(() => authStore.user?.id);
+
+// 邀请是否由自己发起：终局面板显示「已发送邀请，等待对方同意」
+const isRematchSentByMe = computed(
+  () =>
+    onlineRematchRequestedBy.value !== null &&
+    onlineRematchRequestedBy.value === currentUserId.value,
+);
+
+// 邀请是否来自对方：终局面板显示「对方邀请再来一局」+「同意/拒绝」
+const isRematchSentByOpponent = computed(
+  () =>
+    onlineRematchRequestedBy.value !== null &&
+    onlineRematchRequestedBy.value !== currentUserId.value,
+);
+
+// 对手成员（成员列表中排除自己）：用于判断对手是否已离线
+const onlineOpponent = computed(() =>
+  onlinePlayers.value.find((player) => player.id !== currentUserId.value),
+);
+
+// 对手是否已离线：仅当成员记录明确为 false 时视为离线，缺失记录不提前禁用按钮
+const isOpponentOffline = computed(() => onlineOpponent.value?.online === false);
+
+// 房主已离线且当前用户是访客：无法发起邀请，只能返回大厅
+const isHostGoneForGuest = computed(() => !onlineIsHost.value && isOpponentOffline.value);
 
 // 是否可操作：以服务端状态为准，必须处于 playing 且首帧快照已到达（连接 open）
 const canOperate = computed(
@@ -228,6 +280,7 @@ function confirmDeadStones() {
 }
 
 const router = useRouter();
+const route = useRoute();
 
 /**
  * 返回首页入口：按对局阶段区分语义
@@ -274,13 +327,161 @@ function handleExitConfirm() {
   router.push('/');
 }
 
-// 进入联机对局页：存在房间 id 时建立连接（快照重放 + 订阅实时事件）
-onMounted(() => {
+/**
+ * 终局后发起再来一局邀请（房主/访客均可）。
+ * 对手离线时房主该动作会退化为「重新开放房间」，同样由服务端 rematch 事件驱动界面。
+ */
+async function handleRematch() {
+  if (rematchLoading.value) return;
+  rematchLoading.value = true;
+  try {
+    await online.requestRematch();
+  } catch (error) {
+    uiStore.toast(error instanceof Error ? error.message : '发起再来一局失败', 'error');
+  } finally {
+    rematchLoading.value = false;
+  }
+}
+
+/** 访客点击「准备」：成功后由服务端 player_ready / game_started 事件驱动界面 */
+async function handleReady() {
+  if (readyLoading.value) return;
+  readyLoading.value = true;
+  try {
+    await online.ready();
+  } catch (error) {
+    uiStore.toast(error instanceof Error ? error.message : '准备失败', 'error');
+  } finally {
+    readyLoading.value = false;
+  }
+}
+
+/** 同意对方的再来一局邀请：成功后由服务端 rematch + game_started 事件清盘并进入新局 */
+async function handleAcceptRematch() {
+  if (rematchAcceptLoading.value) return;
+  rematchAcceptLoading.value = true;
+  try {
+    await online.acceptRematch();
+  } catch (error) {
+    uiStore.toast(error instanceof Error ? error.message : '同意再来一局失败', 'error');
+  } finally {
+    rematchAcceptLoading.value = false;
+  }
+}
+
+/** 拒绝对方的再来一局邀请：成功后双方停留在终局面板，可再次发起 */
+async function handleDeclineRematch() {
+  if (rematchDeclineLoading.value) return;
+  rematchDeclineLoading.value = true;
+  try {
+    await online.declineRematch();
+  } catch (error) {
+    uiStore.toast(error instanceof Error ? error.message : '拒绝再来一局失败', 'error');
+  } finally {
+    rematchDeclineLoading.value = false;
+  }
+}
+
+/** 等待阶段房主开始棋局：成功后由服务端 game_started 驱动进入 playing */
+async function handleStartGame() {
+  if (startLoading.value) return;
+  startLoading.value = true;
+  try {
+    await online.startGame();
+  } catch (error) {
+    uiStore.toast(error instanceof Error ? error.message : '开始棋局失败', 'error');
+  } finally {
+    startLoading.value = false;
+  }
+}
+
+/** 房主解散房间弹窗「确定」：清空提示、退出联机态并回大厅 */
+function handleRoomClosedConfirm() {
+  online.dismissRoomClosed();
+  gameStore.endOnlineGame();
+  // 房间已被服务端删除，主动销毁连接以停止 WS 自动重连与事件订阅；
+  // 此时 phase 为 aborted，destroy 不会再发送 /leave
+  online.destroy();
+  router.replace('/rooms');
+}
+
+/**
+ * 数据库 board_size（9/13/19）转 core BoardSize 枚举。
+ * 未知值（历史脏数据）按 19 路兜底，避免引擎拿到非法规格无法建盘。
+ */
+function toBoardSize(size: number): BoardSize {
+  if (size === BoardSize.Small) return BoardSize.Small;
+  if (size === BoardSize.Medium) return BoardSize.Medium;
+  return BoardSize.Large;
+}
+
+/**
+ * 刷新后按 URL 中的房间 id 恢复联机对局：
+ * 拉取房间行 → 校验是否可恢复 → 推导执子颜色并重置棋盘 → 建连（快照重放）。
+ * 房间不存在/已终局时提示并退回大厅，避免停留在无法操作的棋盘上。
+ */
+async function restoreOnlineRoom(roomId: string): Promise<void> {
+  // 刷新后内存中的用户信息为空，需先拉取登录态才能判定房主身份与执子颜色
+  if (!authStore.user) await authStore.fetchMe();
+  // 未登录时无法确定房主身份与执子颜色，直接回大厅避免以错误颜色进入对局
+  if (!authStore.user) {
+    uiStore.toast('请先登录后再进入对局', 'warning');
+    router.replace('/rooms');
+    return;
+  }
+  try {
+    const res = await fetch(`/api/rooms/${roomId}`, { credentials: 'include' });
+    if (!res.ok) {
+      uiStore.toast('房间不存在或已解散', 'warning');
+      router.replace('/rooms');
+      return;
+    }
+    const body = (await res.json().catch(() => ({}))) as { room?: RoomInfo };
+    const room = body.room;
+    if (!room) {
+      uiStore.toast('房间不存在或已解散', 'warning');
+      router.replace('/rooms');
+      return;
+    }
+    // 已终局的房间无法继续对局：直接回大厅，不恢复棋盘
+    if (room.status === 'finished' || room.status === 'aborted') {
+      uiStore.toast('对局已结束', 'info');
+      router.replace('/rooms');
+      return;
+    }
+    // 推导本方执子颜色：房主沿用 host_color，访客取相反色
+    const hostColor = room.host_color === 'white' ? StoneColor.White : StoneColor.Black;
+    const myColor =
+      room.host_id === authStore.user?.id
+        ? hostColor
+        : hostColor === StoneColor.Black
+          ? StoneColor.White
+          : StoneColor.Black;
+    gameStore.startOnlineGame({ color: myColor, boardSize: toBoardSize(room.board_size) });
+    online.setRoomId(room.id);
+    await online.connectFromSnapshot(room.id);
+  } catch (error) {
+    // 恢复失败只做本地清理（detach 不发离房请求，避免把房主仍在等待的房间误删除），
+    // 否则卸载时按 waiting 分支处理可能向服务端误发 /leave
+    online.detach();
+    uiStore.toast(error instanceof Error ? error.message : '恢复联机对局失败', 'error');
+    router.replace('/rooms');
+  }
+}
+
+// 进入联机对局页：已有房间 id 时直接建连；刷新场景则按 URL 上的房间 id 恢复
+onMounted(async () => {
   if (gameStore.playMode === 'online' && online.activeRoomId) {
     online.connectFromSnapshot(online.activeRoomId).catch((error) => {
       uiStore.toast(error instanceof Error ? error.message : '连接联机对局失败', 'error');
     });
+    return;
   }
+  // 刷新后 store 状态丢失，仅剩 URL 查询参数：无房间 id 时按单机页面处理
+  const queryRoom = route.query.room;
+  const roomId = typeof queryRoom === 'string' ? queryRoom : '';
+  if (!roomId) return;
+  await restoreOnlineRoom(roomId);
 });
 
 /**
@@ -291,11 +492,13 @@ onMounted(() => {
 watch(
   () => online.activeRoomId,
   (id) => {
-    if (id && gameStore.playMode === 'online') {
-      online.connectFromSnapshot(id).catch((error) => {
-        uiStore.toast(error instanceof Error ? error.message : '连接联机对局失败', 'error');
-      });
-    }
+    if (!id || gameStore.playMode !== 'online') return;
+    // 刷新恢复路径会先显式建连，随后 activeRoomId 变化再触发本监听：
+    // 连接中/已连接时跳过，避免对同一房间重复 connect 并重置连接状态
+    if (online.connectionState === 'connecting' || online.connectionState === 'open') return;
+    online.connectFromSnapshot(id).catch((error) => {
+      uiStore.toast(error instanceof Error ? error.message : '连接联机对局失败', 'error');
+    });
   },
 );
 
@@ -303,9 +506,11 @@ watch(
 onUnmounted(() => {
   // 非联机（含已 reset 的单机）无需处理
   if (gameStore.playMode !== 'online') return;
-  // 等待中离开：只断连退订，保留房间，让全局等待浮框继续展示
+  // 等待中离开：房主只断连退订、保留房间（全局等待浮框继续展示）；
+  // 访客必须真正离房（destroy→POST /leave），释放座位，否则房主会残留一个幽灵对手
   if (onlinePhase.value === 'waiting') {
-    online.detach();
+    if (onlineIsHost.value) online.detach();
+    else online.destroy();
     return;
   }
   // 对局中/已终局：销毁连接并清理状态（playing 离开由服务端判负；
@@ -457,6 +662,130 @@ onUnmounted(() => {
             class="bg-white rounded-lg shadow px-4 py-3 text-sm font-medium text-gray-800"
           >
             对局结束：{{ onlineResultText }}
+          </div>
+          <!-- 终局操作：双向再来一局邀请；房间已解散时不展示 -->
+          <div
+            v-if="
+              gameStore.playMode === 'online' &&
+              (onlinePhase === 'finished' || onlinePhase === 'aborted') &&
+              !onlineRoomClosedMessage
+            "
+            class="bg-white rounded-lg shadow px-4 py-3 text-sm space-y-2"
+          >
+            <!-- 有邀请待处理：按邀请归属展示 -->
+            <template v-if="onlineRematchRequestedBy !== null">
+              <!-- 自己发起：等待对方同意，不可重复提交 -->
+              <button v-if="isRematchSentByMe" class="btn-primary" disabled>
+                已发送邀请，等待对方同意
+              </button>
+              <!-- 对方发起：内联「同意 / 拒绝」 -->
+              <template v-else-if="isRematchSentByOpponent">
+                <p class="text-center text-gray-700 font-medium">对方邀请再来一局</p>
+                <div class="flex gap-2">
+                  <button
+                    class="btn-primary flex-1"
+                    :disabled="rematchAcceptLoading || rematchDeclineLoading"
+                    @click="handleAcceptRematch"
+                  >
+                    {{ rematchAcceptLoading ? '同意中…' : '同意' }}
+                  </button>
+                  <button
+                    class="btn-secondary flex-1"
+                    :disabled="rematchAcceptLoading || rematchDeclineLoading"
+                    @click="handleDeclineRematch"
+                  >
+                    {{ rematchDeclineLoading ? '拒绝中…' : '拒绝' }}
+                  </button>
+                </div>
+              </template>
+            </template>
+            <!-- 无邀请：房主与访客均可发起 -->
+            <template v-else>
+              <!-- 房主已离开：访客无法邀请，只能返回大厅 -->
+              <template v-if="isHostGoneForGuest">
+                <button class="btn-primary" disabled>再来一局</button>
+                <p class="text-center text-xs text-gray-400">房主已离开，请返回大厅</p>
+              </template>
+              <!-- 对手离线时房主动作退化为「重新开放房间」 -->
+              <button v-else class="btn-primary" :disabled="rematchLoading" @click="handleRematch">
+                {{
+                  rematchLoading
+                    ? '发起中…'
+                    : onlineIsHost && isOpponentOffline
+                      ? '重新开放房间（等待新对手）'
+                      : '再来一局'
+                }}
+              </button>
+            </template>
+          </div>
+          <!-- 等待阶段操作：访客准备、房主开始（双方合意后才开局） -->
+          <div
+            v-if="gameStore.playMode === 'online' && onlinePhase === 'waiting' && onlineHasGuest"
+            class="bg-white rounded-lg shadow px-4 py-3 text-sm"
+          >
+            <!-- 访客：未准备显示「准备」，准备后等待房主开始 -->
+            <template v-if="!onlineIsHost">
+              <button
+                v-if="!onlineIsGuestReady"
+                class="btn-primary"
+                :disabled="readyLoading"
+                @click="handleReady"
+              >
+                {{ readyLoading ? '准备中…' : '准备' }}
+              </button>
+              <p v-else class="text-center text-green-600">已准备，等待房主开始</p>
+            </template>
+            <!-- 房主：访客准备后才能开始 -->
+            <template v-else>
+              <button
+                class="btn-primary"
+                :title="`开始 ${onlineRoomInfo?.board_size ?? 19} 路对局`"
+                :disabled="!onlineIsGuestReady || startLoading"
+                @click="handleStartGame"
+              >
+                {{ startLoading ? '开始中…' : '开始棋局' }}
+              </button>
+              <p v-if="!onlineIsGuestReady" class="mt-2 text-center text-xs text-gray-400">
+                等待对手准备
+              </p>
+            </template>
+          </div>
+          <!-- 对局成员卡片：展示昵称、执子颜色与在线状态（仅联机模式） -->
+          <div v-if="gameStore.playMode === 'online'" class="bg-white rounded-lg shadow p-4">
+            <h3 class="font-bold text-gray-800 text-sm mb-2">对局成员</h3>
+            <ul class="space-y-2">
+              <li
+                v-for="player in onlinePlayers"
+                :key="player.id"
+                class="flex items-center justify-between gap-2 text-sm"
+              >
+                <span class="flex items-center gap-2 min-w-0">
+                  <span
+                    class="w-2.5 h-2.5 rounded-full shrink-0"
+                    :class="
+                      player.color === 'black' ? 'bg-stone-900' : 'bg-white border border-gray-300'
+                    "
+                  />
+                  <span class="truncate text-gray-800">{{ player.username }}</span>
+                  <span class="text-xs text-gray-400 shrink-0">
+                    {{ player.color === 'black' ? '执黑' : '执白' }}
+                  </span>
+                </span>
+                <span
+                  class="text-xs shrink-0"
+                  :class="player.online ? 'text-green-600' : 'text-gray-400'"
+                >
+                  {{ player.online ? '在线' : '未连接' }}
+                </span>
+              </li>
+              <!-- 等待阶段未满员时给出占位提示 -->
+              <li
+                v-if="onlinePhase === 'waiting' && onlinePlayers.length < 2"
+                class="text-xs text-gray-400 py-1"
+              >
+                等待对手加入…
+              </li>
+            </ul>
           </div>
           <div class="relative">
             <GameInfo
@@ -614,6 +943,15 @@ onUnmounted(() => {
       @confirm="handleExitConfirm"
     />
 
+    <!-- 房主解散房间提示：不可通过遮罩关闭，只能点「确定」返回大厅 -->
+    <BaseModal v-if="onlineRoomClosedMessage" max-width="sm" overlay-close="none">
+      <div class="text-center">
+        <h3 class="text-lg font-bold text-gray-800 mb-2">房间已解散</h3>
+        <p class="text-sm text-gray-600 mb-4">{{ onlineRoomClosedMessage }}</p>
+        <button class="btn-primary" @click="handleRoomClosedConfirm">确定</button>
+      </div>
+    </BaseModal>
+
     <MobileControlsSheet
       v-if="isMobile && !gameStore.isReplayMode"
       :open="uiStore.showMobileControls"
@@ -649,6 +987,10 @@ onUnmounted(() => {
 .btn-secondary {
   @apply w-full px-4 py-2 bg-gray-200 text-gray-700 rounded-md
     hover:bg-gray-300 transition-colors text-sm;
+}
+.btn-primary {
+  @apply w-full px-4 py-2 bg-sky-600 text-white rounded-md text-sm font-medium
+    hover:bg-sky-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed;
 }
 .toast {
   @apply px-4 py-2 rounded-lg shadow-lg text-sm font-medium

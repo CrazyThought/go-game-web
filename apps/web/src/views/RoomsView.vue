@@ -36,6 +36,8 @@ const loading = ref(false);
 const createBoardSize = ref<BoardSize>(BoardSize.Large);
 /** 创建房间时是否在对手加入后自动开始（默认关闭，由房主手动开始） */
 const autoStart = ref(false);
+/** 创建请求是否进行中：用于禁用按钮，防止连续点击产生重复请求 */
+const creating = ref(false);
 /** 当前用户自己的等待房间：由全局 store 维护，大厅列表不展示 */
 const myWaitingRoom = computed(() => roomStore.waitingRoom);
 /** 切换房间前的确认目标：创建新房间 / 加入指定房间 */
@@ -103,7 +105,8 @@ function enterGame(room: RoomRow): void {
   const boardSize = toBoardSize(room.board_size);
   online.setRoomId(room.id);
   gameStore.startOnlineGame({ color, boardSize });
-  router.push('/game');
+  // URL 带 room 参数：便于刷新对局页时据此恢复联机状态
+  router.push({ path: '/game', query: { room: room.id } });
 }
 
 /** 加入房间（无冲突时的原逻辑） */
@@ -125,8 +128,15 @@ async function doJoin(room: RoomRow): Promise<void> {
   }
 }
 
-/** 创建房间（host 默认执黑）；auto_start 决定对手加入后是否自动开局 */
+/**
+ * 创建房间（host 默认执黑）；auto_start 决定对手加入后是否自动开局。
+ * 服务端对同一房主的等待房间做幂等复用：`reused = true` 表示未新建而是返回已有等待房间。
+ * 用 creating 标记 + try/finally 保证请求期间按钮禁用、结束后无条件复位。
+ */
 async function doCreate(): Promise<void> {
+  // 防重复：请求未结束前的重复点击直接忽略
+  if (creating.value) return;
+  creating.value = true;
   try {
     const res = await fetch('/api/rooms', {
       method: 'POST',
@@ -146,14 +156,21 @@ async function doCreate(): Promise<void> {
       throw new Error((body as { error?: string }).error || '创建房间失败');
     }
     // 创建后不跳转对局页：写入全局 store（由 store 负责轮询），浮框在任意页面都能看到
-    const created = (body as { room?: RoomRow }).room;
+    const { room: created, reused } = body as { room?: RoomRow; reused?: boolean };
     if (created) {
       roomStore.setWaitingRoom(created);
     }
-    uiStore.toast('房间已创建，等待对手加入', 'success');
+    // 复用已有等待房间时提示语义不同，避免让用户误以为又新建了一个房间
+    uiStore.toast(
+      reused ? '你已有一个等待中的房间' : '房间已创建，等待对手加入',
+      reused ? 'info' : 'success',
+    );
     await loadRooms();
   } catch (error) {
     uiStore.toast(error instanceof Error ? error.message : '创建房间失败', 'error');
+  } finally {
+    // 无论成功/失败/提前返回都复位，避免按钮永久停留在「创建中…」
+    creating.value = false;
   }
 }
 
@@ -184,8 +201,9 @@ async function confirmSwitch(): Promise<void> {
     try {
       await roomStore.cancelWaitingRoom();
     } catch (error) {
-      // 退出旧房间失败仅提示，不阻断后续动作
+      // 退出旧房间失败即中止：否则旧房间未释放又去创建/加入，容易出现两个等待房间
       uiStore.toast(error instanceof Error ? error.message : '退出房间失败', 'error');
+      return;
     }
     await loadRooms();
   }
@@ -244,7 +262,9 @@ onMounted(async () => {
         <h2 class="text-lg font-semibold text-stone-800 mb-4">创建房间</h2>
         <div class="flex items-center justify-between gap-3">
           <BoardSizeSelector :model-value="createBoardSize" @change="handleCreateBoardSize" />
-          <button class="btn-primary btn-violet" @click="handleCreate">创建</button>
+          <button class="btn-primary btn-violet" :disabled="creating" @click="handleCreate">
+            {{ creating ? '创建中…' : '创建' }}
+          </button>
         </div>
         <label class="mt-3 flex items-center gap-2 text-xs text-stone-500 cursor-pointer">
           <input v-model="autoStart" type="checkbox" class="h-4 w-4 accent-violet-600" />
@@ -318,7 +338,8 @@ onMounted(async () => {
 <style scoped>
 .btn-primary {
   @apply px-5 py-2 rounded-lg text-sm font-semibold text-white shadow
-    transition-all duration-200 hover:shadow-md;
+    transition-all duration-200 hover:shadow-md
+    disabled:opacity-40 disabled:cursor-not-allowed;
 }
 .btn-violet {
   @apply bg-gradient-to-r from-violet-500 to-purple-600

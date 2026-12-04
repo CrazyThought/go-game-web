@@ -60,6 +60,11 @@ pnpm build
 - [x] 移动端 H5 适配：`useMediaQuery` 视口检测（<1024px）；移动端隐藏侧栏操作按钮，顶部栏状态右侧新增汉堡按钮，点击从底部滑出操作面板（含关闭按钮 + 遮罩关闭）
 - [x] 棋盘四周坐标定位标注：上/下边标列字母（A 起连续、不跳过 I），左/右边标行数字（底部为 1、向上递增）
 - [x] 复盘模式：棋谱列表与终局弹窗对「已结束」棋局提供「复盘」入口，支持逐手回放（可拖动进度条 + 后退/播放暂停/前进图标按钮 + 退出复盘；播放每 1 秒前进 1 手）
+- [x] 联机大厅（`RoomsView`）：房间列表 / 创建 / 加入 / 切换房间确认 / 创建按钮提交中禁用
+- [x] 全局等待浮框（`GlobalWaitingBadge` + `onlineRoomStore`）：任意页面可见、2.5s 轮询、取消房间 / 开始棋局
+- [x] 联机对局页（`onlineGameStore`）：准备 / 开始棋局、成员卡片与在线状态、终局再来一局（双向邀请）、解散弹窗
+- [x] 联机刷新恢复：对局页 URL 为 `/game?room=<id>`，刷新后按房间状态恢复，房间不存在/已终局回大厅
+- [x] 联机时隐藏「新局」「开启模拟」（`GameControls` / `MobileControlsSheet` 的 `online` prop）
 
 ### 3.2 BFF 服务端（Hono）
 
@@ -72,7 +77,12 @@ pnpm build
 - [x] Hono 路由骨架搭好（auth / rooms / ai 三大模块子应用）
 - [x] **auth 认证四接口**：register / login / logout / me（见 3.2.1）
 - [x] **邮箱验证回调**：`GET /api/auth/callback`（PKCE 会话换取，见 3.2.2）
-- [x] **联机房间接口**：`/api/rooms` 六端点（列表/创建/详情/加入/离开/落子）+ `GET /:id/ws` WebSocket 实时通道（服务端裁决 + 房间广播 + 断线宽限 + 心跳）
+- [x] **联机房间接口（全量）**：列表 / 创建 / 详情 / 加入 / 准备 / 开始 / 再来一局（request/accept/decline）/ 离开 / 落子 + `GET /:id/ws` WebSocket 实时通道
+- [x] **房间运行时**（`lib/room-pool.ts`）：进程内连接池、`broadcast` 广播、`closeRoom` 关闭连接、断线宽限 30s、应用层心跳（60s 检测）
+- [x] **房间清理**（`lib/room-cleanup.ts`）：每 60s 删除创建超过 30 分钟的 `waiting / finished / aborted` 房间，不触碰 `playing`
+- [x] **终局归档**：双停手 / 认输 / 主动退出写入 `games`（`result` 枚举），含 SGF 与 `game_data` 快照
+- [x] **再来一局**：房主与访客均可发起邀请（`rematch_requested_by`），对方同意后清空落子直接开新局；对手离线时房主重开为 `waiting`
+- [x] **房间去重**：同一房主最多一个 `waiting` 房间（部分唯一索引 + 创建接口幂等）
 
 > 说明：迁移到 Hono 后已移除 `next`、`react`、`react-dom`、`eslint-config-next` 依赖，改用 `apps/server` 独立的 `eslint.config.mjs`（替代原 `next lint`）；BFF 不再产出浏览器 bundle，原浏览器端 Supabase 客户端 `lib/supabase/client.ts` 一并删除。
 
@@ -97,42 +107,20 @@ pnpm build
 
 ## 4. 待实现功能
 
-### 4.1 高优先级 — BFF API 实现
+### 4.1 高优先级 — AI 对战
 
-- [x] **POST `/api/auth/register`** — 调用 `supabase.auth.signUp()` + cookie 设置
-- [x] **POST `/api/auth/login`** — 调用 `supabase.auth.signInWithPassword()` + cookie 设置
-- [x] **POST `/api/auth/logout`** — 调用 `supabase.auth.signOut()` + cookie 清除
-- [x] **GET `/api/auth/me`** — 返回当前登录用户信息（`supabase.auth.getUser()`）
-- [x] **GET `/api/auth/callback`** — 邮箱验证 PKCE 回调（`exchangeCodeForSession` 换取会话写 cookie）
-- [x] **POST `/api/auth/resend-confirmation`** — 已注册未验证邮箱重发确认邮件（`resend({ type: 'signup' })`）
-- [x] **GET `/api/rooms`** — 查询公开房间列表（`status='waiting'`，批量附带房主 username）
-- [x] **POST `/api/rooms`** — 创建联机房间（`supabase.from('rooms').insert()`，`host_color='black'`）
-- [x] **GET `/api/rooms/[id]`** — 获取房间详情 + 按 step 升序的已落子列表
-- [x] **POST `/api/rooms/[id]/join`** — 加入房间（写入 `guest_id`、置 `playing`、广播 `player_joined`）
-- [x] **POST `/api/rooms/[id]/leave`** — 离开房间（waiting 删除 / playing 置 aborted）
-- [x] **POST `/api/rooms/[id]/moves`** — 落子/停手/认输（GoGame 重放裁决颜色、轮次、坐标）→ `supabase.from('moves').insert()`
-- [x] **GET `/api/rooms/[id]/ws`** — WebSocket 升级（鉴权 → snapshot → 事件推送 + 心跳 + 断线宽限）
 - [ ] **POST `/api/ai/move`** — AI 落子请求（难度、当前棋盘状态）→ 返回坐标
-
-### 4.2 高优先级 — Vue 前端联机集成
-
-- [x] **AuthStore** — 登录/注册/登出/会话管理（通过 fetch BFF API）
-- [x] **登录/注册 UI** — 邮箱密码表单 + HomeView 登录入口
-- [x] **房间列表/创建/加入** — fetch `/api/rooms`（列表 REST）→ 渲染 → 加入创建；加入后经 WS 建连进入对局
-- [x] **WebSocket 落子同步** — 前端 `WebSocketNetworkService` 订阅 `move_client` 事件 → 渲染对手落子（不再直连 Supabase Realtime）
-- [x] **联机 GameView 适配** — `gameStore` 联机字段（`playMode`/`myColor`/`isMyTurn`/`applyExternalMove`/`startOnlineGame`/`endOnlineGame`）+ 对手落子等待 + 双停手终局
-- [x] **联机对局结束后保存** — BFF 终局（双停手/认输/断线）时写入 `games` 表（含 SGF 棋谱 + `game_data` 快照）
-
-### 4.3 中优先级
-
 - [ ] AI 对战界面（难度选择 1-4 + AI 落子动画）
+- [ ] AI 对局历史列表（`saved_games` 表 `type='ai'` 查询）
+
+### 4.2 中优先级
+
 - [ ] 用户个人信息页（profiles 读写）
 - [ ] 用户等级分（rating）显示与更新
-- [ ] 对局历史列表（games 表查询）
-- [ ] AI 对局历史列表（`saved_games` 表 `type='ai'` 查询）
+- [ ] 联机对局历史列表（games 表查询）
 - [x] 端口冲突解决（BFF → 3001）
 
-### 4.4 低优先级
+### 4.3 低优先级
 
 - [ ] PWA 离线支持
 - [ ] i18n 国际化
@@ -222,7 +210,7 @@ export default auth;
 - 前端不直接引入 `@supabase/supabase-js`，所有 Supabase 操作通过 `fetch('/api/...')` 代理
 - BFF 调用 `createClient(c)` 处理 cookie 认证
 - 需要绕过 RLS 的操作（如管理员查询所有用户）使用 `createAdminClient()`
-- **前端不直连 Supabase（含 Realtime）**：实时通道为 BFF WebSocket（`/api/rooms/[id]/ws`），落子走 REST（`POST /api/rooms/[id]/moves`）由 BFF 服务端裁决；前端仅持有同域 WebSocket 客户端 `@go-game/network`
+- **前端不直连 Supabase（含 Realtime）**：实时通道为 BFF WebSocket（`/api/rooms/:id/ws`）；所有联机动作走 REST（加入 / 准备 / 开始 / 落子 / 再来一局 / 离开），落子与终局由 BFF 服务端裁决；前端仅持有同域 WebSocket 客户端 `@go-game/network`
 
 ## 6. TypeScript 类型约定
 
@@ -277,13 +265,13 @@ Vite 通过 `resolve.alias` 直接引用各包源码目录，开发时无需预�
 
 ### 表结构总览
 
-| 表名          | 说明             | 主键/引用                         | 核心字段                                                                                                                         |
-| ------------- | ---------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `profiles`    | 用户扩展信息     | `id → auth.users`                 | `username`, `avatar_url`, `rating(1200)`                                                                                         |
-| `rooms`       | 对局房间         | `id UUID`                         | `host_id`, `guest_id`, `board_size(9/13/19)`, `status`, `host_color(black/white)`                                                |
-| `moves`       | 落子记录         | `id UUID`, `room_id → rooms`      | `player_id`, `color(black/white)`, `x/y`, `step`, `is_pass`                                                                      |
-| `games`       | 已结束联机对局   | `id UUID`                         | `black_id`, `white_id`, `winner_id`, `result`, `sgf_data`, `game_data`, `komi(6.5)`                                              |
-| `saved_games` | 本地/AI 棋局快照 | `id UUID`, `user_id → auth.users` | `type(local/ai)`, `name`, `note`, `board_size`, `game_data(jsonb)`, `total_moves`, `difficulty(1-4)`, `user_color`, `deleted_at` |
+| 表名          | 说明             | 主键/引用                         | 核心字段                                                                                                                                                      |
+| ------------- | ---------------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `profiles`    | 用户扩展信息     | `id → auth.users`                 | `username`, `avatar_url`, `rating(1200)`                                                                                                                      |
+| `rooms`       | 对局房间         | `id UUID`                         | `host_id`, `guest_id`, `board_size(9/13/19)`, `status(room_status)`, `host_color(black/white)`, `auto_start`, `guest_ready`, `rematch_requested_by`           |
+| `moves`       | 落子记录         | `id BIGINT`, `room_id → rooms`    | `player_id`, `color(stone_color)`, `x/y`（停手为 null）, `step`, `is_pass`；唯一索引 `(room_id, step)`                                                        |
+| `games`       | 已结束联机对局   | `id UUID`, `room_id → rooms`      | `black_id`, `white_id`, `winner_id`, `board_size`, `result(game_result)`, `komi(6.5)`, `sgf_data`, `game_data(jsonb)`, `move_count`, `started_at`, `ended_at` |
+| `saved_games` | 本地/AI 棋局快照 | `id UUID`, `user_id → auth.users` | `type(local/ai)`, `name`, `note`, `board_size`, `game_data(jsonb)`, `total_moves`, `difficulty(1-4)`, `user_color`, `deleted_at`                              |
 
 ### RLS 安全矩阵
 
@@ -305,16 +293,20 @@ Vite 通过 `resolve.alias` 直接引用各包源码目录，开发时无需预�
 - `board_size IN (9, 13, 19)`
 - `host_id <> guest_id`
 - `rooms.host_color IN ('black', 'white')`（默认 `'black'`，房主执子色，guest 恒为相反色）
-- `rooms.status` 取值 `waiting / playing / finished / aborted`（状态机 `waiting → playing → finished | aborted`；由 BFF 层管控，数据库未加 check 约束）
+- `rooms.status` 为枚举 `room_status`，取值 `waiting / playing / finished / aborted`（状态机 `waiting → playing → finished | aborted`，由 BFF 层管控）
+- `rooms.auto_start` 默认 `false`，语义为「访客准备后自动开局」；`guest_ready` 记录访客是否已准备；`rematch_requested_by` 记录再来一局邀请发起者
+- 部分唯一索引：同一 `host_id` 最多一个 `status='waiting'` 的房间（配合创建接口幂等，冲突码 23505 回查复用）
 - `moves (room_id, step)` 唯一索引（防止并发重复落子，冲突时接口返回 409）
-- `moves.x BETWEEN 0 AND 18`，`moves.y BETWEEN 0 AND 18`
+- `moves.x BETWEEN 0 AND 18`，`moves.y BETWEEN 0 AND 18`；停手行 `x/y` 为 `null`
+- `games.result` 为枚举 `game_result`：`black_win / white_win / draw / timeout / resign`（联机实际产生前四种）
+- `games` 必填字段：`room_id`、`black_id`、`white_id`、`board_size`、`result`、`komi`、`move_count`、`started_at`；`winner_id` 和棋时为 `null`
 - `saved_games.type IN ('local', 'ai')`
 - `saved_games.difficulty BETWEEN 1 AND 4`（仅 `type = 'ai'` 使用）
 - `saved_games.user_color IN ('black', 'white')`（仅 `type = 'ai'` 使用）
 
 ### Realtime 发布（已废弃，改由 BFF WebSocket）
 
-- 联机实时通道已改用 **BFF WebSocket**（`/api/rooms/[id]/ws`），落子由 BFF 服务端重放裁决后写库、再向房间内连接广播，不再依赖 Supabase Realtime
+- 联机实时通道已改用 **BFF WebSocket**（`/api/rooms/:id/ws`），落子由 BFF 服务端重放裁决后写库、再向房间内连接广播，不再依赖 Supabase Realtime
 - `moves` 表曾加入 `supabase_realtime` publication 的配置可保留不删，但当前不再使用
 
 ### 建表 SQL（参考）
@@ -412,12 +404,12 @@ alter table public.games
 - **协议预留**：`chat` / `chat_message` 事件类型已预留（`sendChat` / `ChatMessage` 均已定义，当前为占位实现，不实际发送）。
 - **落地路径**：MVP 阶段可先在 BFF 内存中转发（不入库，房间生命周期结束即清）；后续需要历史记录时新建 `chat_messages` 表（`room_id`、`sender_id`、`content`、`created_at`）。
 
-### 10.3 观战 / 匹配 / 排位 / 私密房 / 再战换边
+### 10.3 观战 / 匹配 / 排位 / 私密房
 
 - **观战**：当前 WS 的 `snapshot` / `move_client` 广播天然支持第三方只读连接，后续只需放开「非参与者可订阅」的鉴权并新增观战者身份标识。
 - **匹配 / 排位**：`profiles.rating`（默认 1200）字段已就绪，可在此基础上实现匹配队列与 Elo 更新；`games` 表已记录 `winner_id` 支撑战绩统计。
 - **邀请码 / 私密房**：在 `rooms` 表新增 `invite_code` / `visibility` 字段，房间列表与加入接口按可见性过滤即可。
-- **再战 / 换边**：复用现有 `host_color` 反转 + 新建 `rooms` 记录的流程，无需改协议。
+- **再来一局（已实现）**：房主与访客均可发起邀请（`rematch_requested_by`），对方同意后清空落子直接开新局；换边尚未实现，后续可复用 `host_color` 反转 + 新建 `rooms` 记录的流程。
 
 ### 10.4 多实例演进
 

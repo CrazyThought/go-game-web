@@ -14,6 +14,7 @@ import { config } from 'dotenv';
 import { serve } from '@hono/node-server';
 import { WebSocketServer } from 'ws';
 import { startHeartbeat } from './lib/room-pool.js';
+import { startWaitingRoomCleanup } from './lib/room-cleanup.js';
 
 config({ path: '.env.local' });
 
@@ -25,6 +26,9 @@ const wss = new WebSocketServer({ noServer: true });
 
 // 进程级心跳：应用层 ping/pong 检测不活跃连接（选型理由见 room-pool.ts 的 startHeartbeat 注释）
 startHeartbeat();
+
+// 进程级清理：定期删除超时未推进的等待房间（阈值与假设见 room-cleanup.ts 头注释）
+startWaitingRoomCleanup();
 
 const port = Number(process.env.PORT ?? 3001);
 

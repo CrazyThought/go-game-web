@@ -49,26 +49,33 @@ INFISICAL_PROJECT_ID=your-infisical-project-id
 
 ## 2. 开发流程
 
-### 2.1 同时启动前端和 BFF
+### 2.1 启动前端和 BFF（两个终端）
 
 BFF 固定监听 3001（可由 `PORT` 覆盖），Vite 前端固定 3000，并在 `apps/web/vite.config.ts` 中已配置 `/api` 代理到 `http://localhost:3001`，因此无需手工改端口或同步 CORS。
 
-**方式一：同时启动前端与 BFF**
+> **重要**：根目录 `pnpm dev` **只启动 web**，不会启动 BFF；联机 / 登录功能需另开终端启动 BFF。项目目前**未提供** `dev:all` 脚本。
+
+**终端 1 — 启动 BFF（监听 3001）**
 
 ```bash
-# 终端 1 — BFF（监听 3001）
 pnpm --filter @go-game/server dev
-
-# 终端 2 — 前端（使用 3000，/api 请求经 Vite 代理转发到 BFF）
-pnpm dev
 ```
 
-**方式二：仅开发前端（本地模式）**
+`apps/server/src/index.ts` 通过 `dotenv` 加载**当前工作目录**下的 `.env.local`，因此 BFF 必须在 `apps/server` 目录环境下启动（`pnpm --filter` 会自动切换到包目录）。若手动执行 `tsx src/index.ts`，需先 `cd apps/server`，否则读不到 Infisical 配置。
+
+**终端 2 — 启动前端（监听 3000）**
+
+```bash
+pnpm dev
+# → http://localhost:3000（/api 与 /api/rooms/:id/ws 均经 Vite 代理转发到 BFF）
+```
+
+**仅开发前端（本地单机模式）**
 
 ```bash
 pnpm dev
 # → http://localhost:3000
-# 支持 HMR 热更新，所有功能仅依赖 IndexedDB 本地存储
+# 支持 HMR 热更新，单机功能仅依赖 IndexedDB 本地存储
 ```
 
 ### 2.2 代码编写规范
@@ -209,7 +216,7 @@ pnpm format
 ### 4.1 架构概览
 
 ```
-[Vue 前端] ←→ fetch('/api/*') + WebSocket('/api/rooms/[id]/ws') ←→ [Hono BFF] ←→ Supabase
+[Vue 前端] ←→ fetch('/api/*') + WebSocket('/api/rooms/:id/ws') ←→ [Hono BFF] ←→ Supabase
    (浏览器)          HTTP + WS                               (服务器)      PostgreSQL + Auth
                                                  cookie 传递 / Infisical 密钥
 ```
@@ -322,38 +329,42 @@ export default auth;
 
 ### 4.4 联机对战数据流示例
 
+当前联机以「REST 动作 + BFF WebSocket 推送」实现，典型时序：创建 → 访客准备 → 房主开始 → 落子（REST 裁决 + WS 推送）→ 终局 → 再来一局邀请。
+
 ```typescript
-// 1. 前端创建 / 加入房间（REST，均需传递 auth cookie）
+// 1. 房主创建房间（REST，需 auth cookie）
 const res = await fetch('/api/rooms', {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
-  credentials: 'include', // 传递 auth cookie
-  body: JSON.stringify({ board_size: 19 }),
+  credentials: 'include',
+  body: JSON.stringify({ board_size: 19, auto_start: false }),
 });
 const { room } = await res.json();
 
-await fetch(`/api/rooms/${room.id}/join`, {
+// 2. 访客加入并准备（加入后房间仍为 waiting，访客显式准备后房主才能开始）
+await fetch(`/api/rooms/${room.id}/join`, { method: 'POST', credentials: 'include' });
+await fetch(`/api/rooms/${room.id}/ready`, { method: 'POST', credentials: 'include' });
+
+// 3. 房主开始棋局：服务端校验「访客已准备 + 访客在线（WS 连接池）」
+await fetch(`/api/rooms/${room.id}/start`, { method: 'POST', credentials: 'include' });
+
+// 4. 落子 / 停手 / 认输：REST 上报，BFF 用 GoGame 重放裁决后写库并广播
+await fetch(`/api/rooms/${room.id}/moves`, {
   method: 'POST',
   credentials: 'include',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ action: 'move', x: 3, y: 15 }),
 });
 
-// 2. BFF Hono 路由创建房间（apps/server/src/routes/rooms.ts，节选）
-rooms.post('/', async (c) => {
-  const userId = await requireUser(c);
-  if (typeof userId !== 'string') return userId;
-  const { board_size } = await c.req.json();
-  const supabase = await createClient(c);
-  const { data, error } = await supabase
-    .from('rooms')
-    .insert({ host_id: userId, board_size, status: 'waiting', host_color: 'black' })
-    .select()
-    .single();
-  if (error) return c.json({ error: error.message }, 500);
-  return c.json({ room: data });
-});
+// 5. 终局后发起再来一局邀请（房主/访客均可）；被邀请方同意或拒绝
+await fetch(`/api/rooms/${room.id}/rematch/request`, { method: 'POST', credentials: 'include' });
+await fetch(`/api/rooms/${room.id}/rematch/accept`, { method: 'POST', credentials: 'include' });
+```
 
-// 3. BFF WebSocket 端点（apps/server/src/routes/rooms.ts，节选）
-// 前置中间件鉴权（401/403），upgradeWebSocket 回调内维护连接池并派发事件
+BFF WebSocket 端点（`apps/server/src/routes/rooms.ts`，节选）：
+
+```typescript
+// 前置中间件鉴权（401/403）并校验房间参与者，写入 roomSession
 rooms.get(
   '/:id/ws',
   async (c, next) => {
@@ -365,10 +376,10 @@ rooms.get(
   upgradeWebSocket(async (c) => {
     const { userId, roomId, myColor, room } = c.get('roomSession');
     const lastStep = Number(c.req.query('lastStep') ?? '0') || 0;
-    // ... 按 lastStep 增量读取落子（断线续传）
+    // ... 按 lastStep 增量读取落子（断线续传），并查询成员 profiles 构造 players
     return {
       onOpen(_evt, ws) {
-        cancelGrace(roomId, userId);
+        cancelGrace(roomId, userId); // 重连即取消断线宽限
         addConnection(roomId, {
           ws,
           userId,
@@ -376,34 +387,36 @@ rooms.get(
           lastPongAt: Date.now(),
         });
         ws.send(
-          JSON.stringify({ type: 'snapshot', room, moves: newMoves, myColor, status: room.status }),
+          JSON.stringify({
+            type: 'snapshot',
+            room,
+            moves: newMoves,
+            myColor,
+            status: room.status,
+            players,
+          }),
         );
       },
-      onMessage(evt, ws) {
+      onMessage(evt) {
         /* 仅处理 pong 心跳；chat / clock 为预留类型 */
       },
       onClose(_evt, ws) {
-        /* 注销连接，启动断线宽限（30s） */
+        /* 注销连接 → 广播 player_left → scheduleGrace(30s) */
       },
     };
   }),
 );
+```
 
-// 4. 前端联机客户端（packages/network/src/index.ts，节选）
+前端联机客户端（`packages/network/src/index.ts`，节选）：
+
+```typescript
 import { WebSocketNetworkService, NetworkEventType } from '@go-game/network';
 
 const network = new WebSocketNetworkService();
-const snapshot = await network.connect(room.id, 0); // 返回 { room, moves, myColor, status }
+await network.connect(room.id, 0); // 返回 { room, moves, myColor, status, players }
 network.on(NetworkEventType.MoveMade, (payload) => {
   gameStore.applyExternalMove(payload.x, payload.y); // 渲染对手落子
-});
-
-// 落子上报走 REST（由 BFF 服务端裁决后写库并广播）
-await fetch(`/api/rooms/${room.id}/moves`, {
-  method: 'POST',
-  credentials: 'include',
-  headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify({ action: 'move', x: 3, y: 15 }),
 });
 ```
 
@@ -419,6 +432,12 @@ onUnmounted(() => {
   network.disconnect();
 });
 ```
+
+- **建连鉴权**：升级前校验登录（401）与房间参与者身份（403）；`waiting` 房间同样允许建连，便于接收准备/开局事件。
+- **断线宽限 30s**：服务端 `onClose` 注销连接并广播 `player_left`；30s 内同用户重连会取消宽限并按 `lastStep` 增量补拉快照；超时若仍为 `playing` 则置 `aborted`（**不判负**）。
+- **应用层心跳**：服务端每 60s 发送 `{ type: 'ping' }`，前端须回 `{ type: 'pong' }`（`@go-game/network` 已自动应答）；超过 90s 未回应关闭连接（关闭码 4000）。
+- **房间解散**：房主解散等待房间时先广播 `room_closed`，再删除房间并 `closeRoom` 主动关闭该房间全部连接（关闭码 4001），前端收到后弹窗并回大厅。
+- **主动离房**：`waiting` 房主离房删除房间；`playing` 任一参与者调用 `POST /leave` 即判负（`result=resign`），与断线宽限的中止语义区分。
 
 ## 5. 常见问题排查
 
@@ -473,6 +492,12 @@ onUnmounted(() => {
 - **升级前鉴权 403**：非房间参与者连接 WS 返回 403，确认当前用户已被写入 `host_id` / `guest_id`
 - **心跳 / 断线宽限**：服务端每分钟发应用层 `ping`，前端收到须回 `pong`（`@go-game/network` 已自动回）；连续 90s 未回会被关闭连接；断线后 30s 内未重连房间置 `aborted`
 - **step 唯一冲突 409**：并发落子命中 `moves(room_id, step)` 唯一索引时接口返回 409「落子冲突，请重试」，前端需重试或重新拉取快照
+- **403 语义**：`仅房主可发起再来一局` 已不再适用——再来一局房主与访客均可发起；当前 403 表示「非本房间参与者」「仅房主可开始对局」「仅访客可准备」等权限校验失败
+- **开始棋局 409**：房主调用 `/start` 时，`对手尚未加入` / `对手尚未准备` / `对手已离线` / `对局已开始或已结束` 均返回 409，前端需按文案提示先让访客准备并保持连接
+- **再来一局 409**：房间不在 `finished / aborted` 时返回「对局尚未结束」；无待处理邀请时返回「没有待处理的邀请」；对手离线时访客发起返回「房主已离开，请返回大厅」
+- **`room_closed` 后连接被关闭**：房主解散等待房间后服务端会主动关闭该房间全部 WS（关闭码 4001），前端应停止重连、弹窗提示并回大厅，不要原地重试
+- **刷新恢复需要 `?room=`**：对局页 URL 为 `/game?room=<id>`；缺少该参数会被当作普通单机页面，刷新后无法自动回到联机对局
+- **房间消失**：清理任务每 60s 删除创建超过 30 分钟的 `waiting / finished / aborted` 房间；若房间已被清理，`GET /api/rooms/:id` 返回 404，前端提示「房间不存在或已解散」并回大厅
 
 ### 5.10 端口约定与冲突排查
 
