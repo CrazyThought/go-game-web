@@ -84,6 +84,18 @@ export interface MoveMadePayload {
   isPass?: boolean;
 }
 
+/** 聊天消息负载（服务端广播体，at 为服务端 ISO 时间戳） */
+export interface ChatMessagePayload {
+  /** 发言人用户 id */
+  userId: string;
+  /** 发言人昵称；profiles 缺失时服务端回退「匿名玩家」 */
+  username: string;
+  /** 消息正文（已由服务端 trim，长度 1–200） */
+  text: string;
+  /** 服务端接收时间（ISO 8601） */
+  at: string;
+}
+
 export type NetworkEventHandler<T = unknown> = (data: T) => void;
 
 /**
@@ -102,8 +114,8 @@ export interface INetworkService {
   sendPass(): Promise<void>;
   /** 上报认输 */
   sendResign(): Promise<void>;
-  /** 发送聊天消息（本轮预留：不发送） */
-  sendChat(message: string): void;
+  /** 发送聊天消息（REST 上报，服务端校验后经 WebSocket 广播回房间） */
+  sendChat(message: string): Promise<void>;
   /** 订阅语义事件 */
   on<T>(event: NetworkEventType, handler: NetworkEventHandler<T>): void;
   /** 取消订阅语义事件 */
@@ -171,6 +183,23 @@ export class WebSocketNetworkService implements INetworkService {
   }
 
   /**
+   * 发送聊天消息：与落子一致走 REST（POST /api/rooms/:id/chat），
+   * 由服务端校验长度/频率后广播，前端不做本地回显（避免与广播重复）。
+   */
+  async sendChat(message: string): Promise<void> {
+    const res = await fetch(`/api/rooms/${this.roomId}/chat`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: message }),
+    });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(body.error || `发送失败(${res.status})`);
+    }
+  }
+
+  /**
    * 向 BFF 上报落子/停手/认输。
    * 按服务端合同动作上报走 REST（POST /api/rooms/:id/moves，含规则裁决），
    * WebSocket 仅承担服务端 → 客户端的推送，因此这里直接 fetch 而非 socket.send。
@@ -189,10 +218,6 @@ export class WebSocketNetworkService implements INetworkService {
       const body = (await res.json().catch(() => ({}))) as { error?: string };
       throw new Error(body.error || `请求失败(${res.status})`);
     }
-  }
-
-  sendChat(_message: string): void {
-    // 本轮预留：聊天通道尚未接入服务端，暂不发送
   }
 
   on<T>(event: NetworkEventType, handler: NetworkEventHandler<T>): void {
@@ -303,12 +328,22 @@ export class WebSocketNetworkService implements INetworkService {
       case 'rematch_declined':
         this.emit(NetworkEventType.RematchDeclined, data);
         break;
+      case 'chat': {
+        // 聊天广播：字段缺失时给出安全默认值，避免上层渲染出错
+        const payload: ChatMessagePayload = {
+          userId: typeof data.userId === 'string' ? data.userId : '',
+          username: typeof data.username === 'string' ? data.username : '匿名玩家',
+          text: typeof data.text === 'string' ? data.text : '',
+          at: typeof data.at === 'string' ? data.at : new Date().toISOString(),
+        };
+        this.emit<ChatMessagePayload>(NetworkEventType.ChatMessage, payload);
+        break;
+      }
       case 'ping':
         this.socket?.send(JSON.stringify({ type: 'pong' }));
         break;
-      case 'chat':
       case 'clock':
-        // 本轮预留：聊天与倒计时事件后续接入
+        // 本轮预留：倒计时事件后续接入
         break;
       default:
         break;
@@ -380,8 +415,9 @@ export class MockNetworkService implements INetworkService {
 
   async sendResign(): Promise<void> {}
 
-  sendChat(_message: string): void {
-    // 本轮预留：内存版同样不发送
+  sendChat(_message: string): Promise<void> {
+    // 内存版无服务端，聊天不产生任何副作用
+    return Promise.resolve();
   }
 
   on<T>(event: NetworkEventType, handler: NetworkEventHandler<T>): void {

@@ -29,7 +29,8 @@
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 import { NetworkEventType, WebSocketNetworkService } from '@go-game/network';
-import type { MoveMadePayload, RoomSnapshot } from '@go-game/network';
+import type { ChatMessagePayload, MoveMadePayload, RoomSnapshot } from '@go-game/network';
+import { StoneColor } from '@go-game/core';
 import type { BoardSize } from '@go-game/core';
 import { useGameStore } from './gameStore';
 import { useUIStore } from './uiStore';
@@ -63,6 +64,14 @@ interface PlayerJoinedPayload {
   username?: string;
   /** 访客执子颜色（BFF 扩展字段） */
   color?: 'black' | 'white';
+  /** 该成员是否为房主（重连广播携带，用于成员缺失时按正确角色补齐） */
+  isHost?: boolean;
+  /**
+   * 是否为「连接恢复」而非首次加入。
+   * 断线宽限期内重连会收到此标记，前端只刷新在线状态，
+   * 不重置准备状态、不切阶段、不重复播报「加入房间」。
+   */
+  reconnect?: boolean;
 }
 
 /** 服务端 player_left 事件负载（userId 用于定位离开的成员） */
@@ -79,6 +88,8 @@ interface PlayerReadyPayload {
 interface RematchInvitedPayload {
   /** 发起邀请的用户 id（用于区分「自己发起」与「对方发起」） */
   fromUserId?: string;
+  /** 发起方选择的「下一局是否黑白互换」 */
+  swapColors?: boolean;
 }
 
 /** 服务端 rematch_declined 事件负载：拒绝邀请的一方 */
@@ -108,6 +119,8 @@ export interface RoomInfo {
   guest_ready: boolean;
   /** 再来一局邀请的发起者用户 id；null 表示当前没有待处理邀请 */
   rematch_requested_by: string | null;
+  /** 本次邀请是否要求黑白互换（同意后由服务端翻转 host_color） */
+  rematch_swap_colors: boolean;
 }
 
 /** 服务端 rematch 事件负载：重开后房间所处的阶段 */
@@ -115,6 +128,8 @@ interface RematchPayload {
   status?: string;
   /** 是否为「对手离线后房主重新开放房间」：为 true 时需清空访客座位与准备状态 */
   reopened?: boolean;
+  /** 换边后的房主执子色；对手离线重新开放房间的分支不携带该字段 */
+  hostColor?: 'black' | 'white';
 }
 
 /**
@@ -137,6 +152,30 @@ export interface PlayerInfo {
 /** 联机房间阶段（与 BFF RoomRow.status 一致）：以服务端为唯一权威 */
 export type RoomPhase = 'waiting' | 'playing' | 'finished' | 'aborted';
 
+/** 系统消息的颜色级别：界面据此用不同颜色与普通聊天消息区分 */
+export type ChatLevel = 'info' | 'success' | 'warning' | 'danger';
+
+/**
+ * 聊天流中的一条消息。
+ * 用户消息来自服务端 chat 广播；系统消息由前端根据既有 WS 事件派生（不额外落库/广播）。
+ */
+export interface ChatItem {
+  /** 本地生成的唯一 id（自增序号 + 时间戳），供 v-for key 使用 */
+  id: string;
+  /** user = 用户发言；system = 系统事件播报 */
+  kind: 'user' | 'system';
+  /** 仅 system 使用：决定展示颜色 */
+  level?: ChatLevel;
+  /** 发言人 id（system 可空） */
+  userId?: string;
+  /** 发言人昵称（system 可空） */
+  username?: string;
+  /** 消息正文（系统消息为已拼好的中文文案） */
+  text: string;
+  /** 时间戳（用户消息为服务端 ISO 时间，系统消息为本地时间） */
+  at: string;
+}
+
 /** 联机连接阶段：connecting 表示已发起建连但首帧快照尚未到达 */
 export type OnlineConnectionState = 'connecting' | 'open' | 'closed';
 
@@ -145,6 +184,12 @@ let networkService: WebSocketNetworkService | null = null;
 
 // 是否已订阅事件，避免重复 on 导致事件处理器被多次触发（与单例服务一一对应，放在 store 外）
 let subscribed = false;
+
+/** 聊天流最多保留的消息条数，超出丢弃最旧记录，避免长时间对局内存无限增长 */
+const CHAT_MAX_MESSAGES = 100;
+
+/** 聊天消息本地自增序号，与时间戳拼成稳定 id（同一毫秒内连发也不会冲突） */
+let chatSeq = 0;
 
 /** 获取（惰性创建）WS 服务单例 */
 function getService(): WebSocketNetworkService {
@@ -187,6 +232,27 @@ export const useOnlineGameStore = defineStore('onlineGame', () => {
     const requester = rematchRequestedBy.value;
     return requester !== null && requester !== authStore.user?.id;
   });
+  // 聊天流：用户发言与系统播报共用一个数组，按到达顺序展示
+  const chatMessages = ref<ChatItem[]>([]);
+
+  /** 追加一条聊天流消息并裁剪到上限（超出丢最旧，界面不再回看更早内容） */
+  function pushChat(item: Omit<ChatItem, 'id'>): void {
+    chatMessages.value.push({ ...item, id: `${Date.now()}-${chatSeq++}` });
+    if (chatMessages.value.length > CHAT_MAX_MESSAGES) {
+      chatMessages.value.splice(0, chatMessages.value.length - CHAT_MAX_MESSAGES);
+    }
+  }
+
+  /** 追加系统消息：level 决定界面颜色（success 绿 / info 蓝 / warning 橙 / danger 红） */
+  function pushSystemMessage(text: string, level: ChatLevel): void {
+    pushChat({ kind: 'system', level, text, at: new Date().toISOString() });
+  }
+
+  /** 按用户 id 取昵称用于系统播报；成员列表缺失时回退「匿名玩家」 */
+  function usernameOf(userId?: string): string {
+    if (!userId) return '匿名玩家';
+    return players.value.find((player) => player.id === userId)?.username ?? '匿名玩家';
+  }
 
   /** 同步本地已消费游标：联机棋盘 moveHistory 长度即全局 step（引擎 step 自 1 连续编号） */
   function syncLastStep(): void {
@@ -254,34 +320,46 @@ export const useOnlineGameStore = defineStore('onlineGame', () => {
    * 手动开局模式下房间仍为 waiting，由房主点击「开始棋局」后下发的 game_started 置为 playing。
    */
   const onPlayerJoined = (payload?: PlayerJoinedPayload): void => {
-    hasGuest.value = true;
-    // 新访客加入后服务端会把 guest_ready 重置为 false（必须重新准备），
-    // 前端同步本地房间行，避免沿用旧访客的就绪状态让房主提前开局
-    if (roomInfo.value) roomInfo.value.guest_ready = false;
-    // 增量维护成员列表：同 id 已存在则刷新昵称/颜色并恢复在线，否则作为非房主访客追加
     const joinedId = payload?.userId;
+    // 连接恢复（断线宽限内重连）与首次加入走不同分支：重连只修正在线状态
+    const isReconnect = payload?.reconnect === true;
+
+    // 成员列表是两端在线状态的唯一来源：首次加入与重连都要刷新，
+    // 否则对端此前收到的 player_left 会让「已重连的玩家」永远显示为离线
     if (joinedId) {
       const existing = players.value.find((player) => player.id === joinedId);
       if (existing) {
-        existing.username = payload.username || existing.username;
-        if (payload.color) existing.color = payload.color;
+        existing.username = payload?.username || existing.username;
+        if (payload?.color) existing.color = payload.color;
         existing.online = true;
       } else {
         players.value.push({
           id: joinedId,
-          username: payload.username || '匿名玩家',
+          username: payload?.username || '匿名玩家',
           // 服务端未带颜色时按访客默认执白（房主默认执黑）
-          color: payload.color ?? 'white',
-          isHost: false,
+          color: payload?.color ?? 'white',
+          // 重连广播会携带 isHost，避免在成员缺失时把房主误建成访客
+          isHost: payload?.isHost ?? false,
           online: true,
         });
       }
     }
+
+    // 重连仅刷新在线状态：不重置准备状态、不切阶段、不重复播报「加入房间」，
+    // 否则每次刷新页面都会把房主的「开始棋局」重新禁用一遍，并在聊天流里刷屏
+    if (isReconnect) return;
+
+    hasGuest.value = true;
+    // 新访客加入后服务端会把 guest_ready 重置为 false（必须重新准备），
+    // 前端同步本地房间行，避免沿用旧访客的就绪状态让房主提前开局
+    if (roomInfo.value) roomInfo.value.guest_ready = false;
     if (payload?.status === 'playing') {
       phase.value = 'playing';
       gameStore.isThinking = false;
       uiStore.toast('对手已加入，对局开始', 'success');
     }
+    // 系统播报：让聊天流里留下进程痕迹（颜色与普通消息区分）
+    pushSystemMessage(`${payload?.username || usernameOf(joinedId)} 加入了房间`, 'success');
   };
 
   /**
@@ -291,6 +369,8 @@ export const useOnlineGameStore = defineStore('onlineGame', () => {
    */
   const onPlayerLeft = (payload?: PlayerLeftPayload): void => {
     const leftId = payload?.userId;
+    // 昵称必须在移除成员前取，否则等待阶段离开的成员被过滤后只能拿到「匿名玩家」
+    const leftName = usernameOf(leftId);
     // 开局前访客离开：房间仍是 waiting，仅清除对手标记，房主回到「等待对手加入」
     if (phase.value === 'waiting') {
       hasGuest.value = false;
@@ -304,30 +384,40 @@ export const useOnlineGameStore = defineStore('onlineGame', () => {
       if (leftId) {
         players.value = players.value.filter((player) => player.id !== leftId);
       }
+      pushSystemMessage(`${leftName} 离开了房间`, 'warning');
       return;
     }
-    // 对局中离开：保留成员记录但标记为未连接，成员卡片据此展示「未连接」
+    // 对局中离开：只把成员标记为未连接，**不改阶段**。
+    // 服务端分两段处理：断线 5 秒只广播 player_left，20 秒后才判定踢出并广播 game_end；
+    // 期间对手可能重连。若在此处就置 aborted，会提前弹终局面板并让棋盘不可用
     const left = leftId ? players.value.find((player) => player.id === leftId) : undefined;
     if (left) left.online = false;
-    phase.value = 'aborted';
-    gameStore.isThinking = false;
+    // 播报文案区分「断开连接」：宽限期内的重连会收到 reconnect 广播，成员标记自愈
+    pushSystemMessage(`${leftName} 断开连接`, 'warning');
   };
 
   /**
    * 访客准备完成：同步房间行的准备标记，房主的「开始棋局」随之可用。
    * 自动开局房间会紧接着收到 game_started，本处理器只负责更新准备态。
    */
-  const onPlayerReady = (_payload?: PlayerReadyPayload): void => {
+  const onPlayerReady = (payload?: PlayerReadyPayload): void => {
     if (roomInfo.value) roomInfo.value.guest_ready = true;
+    pushSystemMessage(`${usernameOf(payload?.userId)} 已准备`, 'info');
   };
 
-  /** 收到再来一局邀请：记录发起者；若发起者是对方则提示（自己发起时已有本地按钮反馈） */
+  /** 收到再来一局邀请：记录发起者与是否换边；若发起者是对方则提示（自己发起时已有本地按钮反馈） */
   const onRematchInvited = (payload?: RematchInvitedPayload): void => {
     const fromUserId = payload?.fromUserId;
     if (!fromUserId) return;
-    if (roomInfo.value) roomInfo.value.rematch_requested_by = fromUserId;
+    const swapColors = payload?.swapColors === true;
+    if (roomInfo.value) {
+      roomInfo.value.rematch_requested_by = fromUserId;
+      roomInfo.value.rematch_swap_colors = swapColors;
+    }
     if (fromUserId !== authStore.user?.id) {
-      uiStore.toast('对方邀请再来一局', 'info');
+      const inviteText = swapColors ? '对方邀请再来一局（黑白互换）' : '对方邀请再来一局';
+      uiStore.toast(inviteText, 'info');
+      pushSystemMessage(inviteText, 'info');
     }
   };
 
@@ -336,6 +426,7 @@ export const useOnlineGameStore = defineStore('onlineGame', () => {
     if (roomInfo.value) roomInfo.value.rematch_requested_by = null;
     if (payload?.byUserId !== authStore.user?.id) {
       uiStore.toast('对方拒绝了再来一局', 'info');
+      pushSystemMessage('对方拒绝了再来一局', 'warning');
     }
   };
 
@@ -344,6 +435,7 @@ export const useOnlineGameStore = defineStore('onlineGame', () => {
     phase.value = 'playing';
     gameStore.isThinking = false;
     uiStore.toast('对局开始', 'success');
+    pushSystemMessage('对局开始', 'success');
   };
 
   /** 对局结束：按 reason 与胜负关系生成终局文案（联机终局不做单机死棋标记流程）*/
@@ -366,6 +458,8 @@ export const useOnlineGameStore = defineStore('onlineGame', () => {
     // 服务端终局裁决生效后锁定棋盘，防止继续落子与远端分叉
     gameStore.onlineEnded = true;
     uiStore.toast(text, 'info');
+    // 中止类结束（断线/离开）用橙色提醒，正常完赛用蓝色信息
+    pushSystemMessage(`对局结束：${text}`, isAborted ? 'warning' : 'info');
   };
 
   /**
@@ -373,21 +467,47 @@ export const useOnlineGameStore = defineStore('onlineGame', () => {
    * 房间已被服务端删除，不能再做任何操作；由对局页弹窗引导用户返回大厅。
    */
   const onRoomClosed = (): void => {
-    roomClosedMessage.value = '房主已解散房间';
-    phase.value = 'aborted';
     gameStore.isThinking = false;
     gameStore.onlineEnded = true;
+    // 房主自己点「取消房间」时服务端同样广播 room_closed，
+    // 此时无需给房主本人弹「房主已解散房间」，只做对局收尾
+    if (isHost.value) return;
+    roomClosedMessage.value = '房主已解散房间';
+    phase.value = 'aborted';
+    pushSystemMessage('房主已解散房间', 'danger');
+  };
+
+  /** 聊天广播：只做追加展示，不做任何状态联动（消息不参与对局裁决） */
+  const onChat = (payload: ChatMessagePayload): void => {
+    if (!payload.text) return;
+    pushChat({
+      kind: 'user',
+      userId: payload.userId,
+      username: payload.username,
+      text: payload.text,
+      at: payload.at,
+    });
   };
 
   /**
-   * 再来一局达成：按本局执子颜色与棋盘规格重置棋盘，并回到等待/对局阶段。
+   * 再来一局达成：按服务端下发的房主执子色重置棋盘，并回到等待/对局阶段。
    * 由「对方同意邀请」或「对手离线后房主重新开放房间」触发；
    * 服务端已清空该房间历史落子，本地消费游标必须同步归零，
    * 否则新对局的首批落子会被 step 单调过滤误判为「已消费」而丢失。
    * 不再在此提示「新对局」——同意路径随后会收到 game_started 统一提示，避免双提示。
    */
   const onRematch = (payload?: RematchPayload): void => {
-    const color = gameStore.myColor;
+    // 换边时服务端已翻转 host_color，本方颜色必须按其重新推导（isHost 决定谁是 host）；
+    // 未携带 hostColor（对手离线重新开放房间）时沿用旧颜色
+    const nextHostColor = payload?.hostColor;
+    // 与旧 host_color 对比判断本局是否真的发生了换边（供系统消息播报）
+    const isSwapped = nextHostColor !== undefined && nextHostColor !== roomInfo.value?.host_color;
+    const color =
+      nextHostColor === undefined
+        ? gameStore.myColor
+        : (nextHostColor === 'black') === isHost.value
+          ? StoneColor.Black
+          : StoneColor.White;
     const size = (roomInfo.value?.board_size ?? 19) as BoardSize;
     gameStore.startOnlineGame({ color, boardSize: size });
     gameStore.onlineLastStep = 0;
@@ -397,7 +517,19 @@ export const useOnlineGameStore = defineStore('onlineGame', () => {
     resultText.value = '';
     gameStore.onlineEnded = false;
     // 邀请已被服务端消费（同意/重开），本地同步清除，避免终局面板残留邀请态
-    if (roomInfo.value) roomInfo.value.rematch_requested_by = null;
+    if (roomInfo.value) {
+      roomInfo.value.rematch_requested_by = null;
+      roomInfo.value.rematch_swap_colors = false;
+      // 成员卡片颜色以 host_color 推导，换边后必须同步重算，否则卡片仍显示旧颜色
+      if (nextHostColor !== undefined) {
+        roomInfo.value.host_color = nextHostColor;
+        const guestColor = nextHostColor === 'black' ? 'white' : 'black';
+        players.value = players.value.map((player) => ({
+          ...player,
+          color: player.isHost ? nextHostColor : guestColor,
+        }));
+      }
+    }
     // 对手离线时房主触发的重开：服务端已清空访客座位与准备状态，房间回到等待新对手
     if (payload?.reopened === true) {
       players.value = players.value.filter((player) => player.isHost);
@@ -407,7 +539,11 @@ export const useOnlineGameStore = defineStore('onlineGame', () => {
         roomInfo.value.guest_ready = false;
       }
       uiStore.toast('对手已离开，房间已重新开放', 'info');
+      pushSystemMessage('对手已离开，房间已重新开放', 'warning');
+      return;
     }
+    // 未重新开放（同一对手开新局）：仅换边时补充播报，开局提示由 game_started 统一给出
+    if (isSwapped) pushSystemMessage('本局双方交换黑白', 'info');
   };
 
   /** 退订全部联机事件（destroy 与 detach 共用，保证处理器不重复注册、不泄漏） */
@@ -425,6 +561,7 @@ export const useOnlineGameStore = defineStore('onlineGame', () => {
     service.off(NetworkEventType.Rematch, onRematch);
     service.off(NetworkEventType.RematchInvited, onRematchInvited);
     service.off(NetworkEventType.RematchDeclined, onRematchDeclined);
+    service.off(NetworkEventType.ChatMessage, onChat);
     subscribed = false;
   }
 
@@ -447,6 +584,8 @@ export const useOnlineGameStore = defineStore('onlineGame', () => {
     // 已连上同一房间：无需重复订阅/建连（重复建连会重置连接阶段并可能丢事件）
     if (activeRoomId.value === id && connectionState.value === 'open') return;
     activeRoomId.value = id;
+    // 换房或重新建连：清空上一房间残留的聊天流，避免消息串台
+    chatMessages.value = [];
     const service = getService();
     // 建连期间重新进入 connecting，首帧快照的 onSnapshot 到达后才置 open
     connectionState.value = 'connecting';
@@ -462,6 +601,7 @@ export const useOnlineGameStore = defineStore('onlineGame', () => {
       service.on(NetworkEventType.Rematch, onRematch);
       service.on(NetworkEventType.RematchInvited, onRematchInvited);
       service.on(NetworkEventType.RematchDeclined, onRematchDeclined);
+      service.on(NetworkEventType.ChatMessage, onChat);
       subscribed = true;
     }
 
@@ -501,6 +641,7 @@ export const useOnlineGameStore = defineStore('onlineGame', () => {
     roomInfo.value = null;
     roomClosedMessage.value = null;
     connectionState.value = 'closed';
+    chatMessages.value = [];
   }
 
   /**
@@ -524,6 +665,7 @@ export const useOnlineGameStore = defineStore('onlineGame', () => {
     roomClosedMessage.value = null;
     connectionState.value = 'closed';
     resultText.value = '';
+    chatMessages.value = [];
   }
 
   /** 上报落子（调用方已先完成本地落子；上报走 REST，成功后推进消费游标滤掉自己的回显） */
@@ -543,6 +685,19 @@ export const useOnlineGameStore = defineStore('onlineGame', () => {
     await getService().sendResign();
   }
 
+  /**
+   * 发送聊天消息（REST 上报，服务端校验后经 WebSocket 广播回房间）。
+   * 不做本地回显：以广播为准，保证两端消息顺序一致且不重复。
+   * @param text 消息正文；空白内容直接忽略，不发起请求
+   */
+  async function sendChat(text: string): Promise<void> {
+    const content = text.trim();
+    if (!content) return;
+    // 连接未就绪时不发起请求：服务端按 URL 里的房间 id 处理，空 id 会产生无意义的 404
+    if (!activeRoomId.value || connectionState.value !== 'open') return;
+    await getService().sendChat(content);
+  }
+
   /** 关闭解散提示（对局页点击「确定」返回大厅前调用） */
   function dismissRoomClosed(): void {
     roomClosedMessage.value = null;
@@ -554,17 +709,25 @@ export const useOnlineGameStore = defineStore('onlineGame', () => {
    * 作为用户可见文案抛出，由调用方 toast。
    * @param path 动作子路径（如 '/ready'、'/rematch/accept'）
    * @param fallbackMessage 服务端未返回 error 时的兜底文案
+   * @param body 可选 JSON 请求体（如再来一局邀请的 { swapColors }）
    */
-  async function postRoomAction(path: string, fallbackMessage: string): Promise<void> {
+  async function postRoomAction(
+    path: string,
+    fallbackMessage: string,
+    body?: unknown,
+  ): Promise<void> {
     const id = activeRoomId.value;
     if (!id) return;
     const res = await fetch(`/api/rooms/${id}${path}`, {
       method: 'POST',
       credentials: 'include',
+      ...(body === undefined
+        ? {}
+        : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
     });
     if (!res.ok) {
-      const body = (await res.json().catch(() => ({}))) as { error?: string };
-      throw new Error(body.error || fallbackMessage);
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(data.error || fallbackMessage);
     }
   }
 
@@ -587,9 +750,10 @@ export const useOnlineGameStore = defineStore('onlineGame', () => {
   /**
    * 发起再来一局邀请（POST /api/rooms/:id/rematch/request），房主与访客均可调用。
    * 对方同意后服务端广播 rematch + game_started；对手离线时房主侧会直接重开房间。
+   * @param swapColors 是否要求下一局黑白互换（随邀请一起落库，被邀请方同意后生效）
    */
-  async function requestRematch(): Promise<void> {
-    await postRoomAction('/rematch/request', '发起再来一局失败');
+  async function requestRematch(swapColors = false): Promise<void> {
+    await postRoomAction('/rematch/request', '发起再来一局失败', { swapColors });
   }
 
   /** 同意对方的再来一局邀请（POST /api/rooms/:id/rematch/accept） */
@@ -620,6 +784,8 @@ export const useOnlineGameStore = defineStore('onlineGame', () => {
     isRematchInvited,
     // 房主解散房间提示
     roomClosedMessage,
+    // 聊天流（用户消息 + 系统播报）与发送动作
+    chatMessages,
     setRoomId,
     getRoomId,
     connectFromSnapshot,
@@ -634,5 +800,6 @@ export const useOnlineGameStore = defineStore('onlineGame', () => {
     requestRematch,
     acceptRematch,
     declineRematch,
+    sendChat,
   };
 });

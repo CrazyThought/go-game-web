@@ -60,7 +60,10 @@ go-game-monorepo/
 │   │   │   ├── components/rooms/     # 联机大厅组件
 │   │   │   │   └── GlobalWaitingBadge.vue # 全局等待浮框（任意页面可见）
 │   │   │   ├── components/game/      # 对局页组件
-│   │   │   │   └── MobileControlsSheet.vue # 移动端底部操作面板
+│   │   │   │   ├── MobileControlsSheet.vue # 移动端底部操作面板
+│   │   │   │   ├── MobileChatSheet.vue     # 移动端聊天弹层（顶栏图标唤起、键盘上移适配）
+│   │   │   │   ├── OnlineMembersCard.vue   # 联机成员列表（宽屏左侧栏 / 小屏右侧栏复用）
+│   │   │   │   └── ChatPanel.vue           # 对局聊天面板（用户消息 + 彩色系统消息）
 │   │   │   ├── components/modals/    # 弹窗组件
 │   │   │   │   ├── ExitConfirmModal.vue   # 退出确认
 │   │   │   │   ├── GameOverModal.vue      # 对局结束
@@ -245,16 +248,17 @@ territory: TerritoryResult   # 实时目数统计
 | POST | `/api/rooms/:id/rematch/decline` | 拒绝再来一局                          | ✅ 已实现 |
 | POST | `/api/rooms/:id/leave`           | 离开房间（等待解散 / 对局中判负）     | ✅ 已实现 |
 | POST | `/api/rooms/:id/moves`           | 落子/停手/认输（服务端规则裁决）      | ✅ 已实现 |
+| POST | `/api/rooms/:id/chat`            | 发送聊天消息（长度/频率校验后广播）   | ✅ 已实现 |
 | GET  | `/api/rooms/:id/ws`              | 房间 WebSocket 实时通道               | ✅ 已实现 |
 | POST | `/api/ai/move`                   | AI 落子                               | 🚧 501    |
 
 **房间运行时模块（BFF 进程内）**：
 
-| 模块     | 路径                                                          | 职责                                                                                                                                                                                  |
-| -------- | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 连接池   | [lib/room-pool.ts](../apps/server/src/lib/room-pool.ts)       | 维护 `roomId → 连接集合` 映射；提供 `broadcast` 房间广播、`closeRoom` 关闭连接并清理定时器；断线宽限 30s（期间重连取消）；应用层心跳每 60s 发送 `ping`，超过 90s 未回 `pong` 强制断开 |
-| 定时清理 | [lib/room-cleanup.ts](../apps/server/src/lib/room-cleanup.ts) | 每 60s 扫描并删除 `status ∈ (waiting, finished, aborted)` 且创建超过 30 分钟的房间；不触碰 `playing`                                                                                  |
-| 进程入口 | [src/index.ts](../apps/server/src/index.ts)                   | 启动时注册心跳与清理任务，并注入 `WebSocketServer({ noServer: true })` 接管升级握手                                                                                                   |
+| 模块     | 路径                                                          | 职责                                                                                                                                                                                                                  |
+| -------- | ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 连接池   | [lib/room-pool.ts](../apps/server/src/lib/room-pool.ts)       | 维护 `roomId → 连接集合` 映射；提供 `broadcast` 房间广播、`closeRoom` 关闭连接并清理定时器；断线宽限两段式（5s 广播未连接 / 20s 判定踢出，期间重连取消）；应用层心跳每 60s 发送 `ping`，超过 90s 未回 `pong` 强制断开 |
+| 定时清理 | [lib/room-cleanup.ts](../apps/server/src/lib/room-cleanup.ts) | 每 60s 扫描并删除 `status ∈ (waiting, finished, aborted)` 且创建超过 30 分钟的房间；不触碰 `playing`                                                                                                                  |
+| 进程入口 | [src/index.ts](../apps/server/src/index.ts)                   | 启动时注册心跳与清理任务，并注入 `WebSocketServer({ noServer: true })` 接管升级握手                                                                                                                                   |
 
 > 两个运行时模块均为**进程内内存实现**，依赖「BFF 单实例长驻」假设；多实例部署需迁移到 Redis 等共享存储。
 
@@ -352,7 +356,8 @@ defineStore('ui', () => {
 - 维护 `activeRoomId` / `phase`（waiting/playing/finished/aborted）/ `connectionState` / `resultText` / `hasGuest` / `players` / `roomInfo` / `roomClosedMessage` 等；
 - 由服务端快照与 WS 事件驱动，把落子、加入/离开、准备、开局、终局、解散、再来一局等事件桥接到 `gameStore` / `uiStore`；
 - 动作上报（落子/停手/认输、准备/开始、再来一局邀请/同意/拒绝）统一走 REST，WS 仅做服务端 → 客户端推送；
-- 全局唯一：等待浮框与对局页共享同一份联机状态，避免各自持有 ref 导致状态不一致。
+- 全局唯一：等待浮框与对局页共享同一份联机状态，避免各自持有 ref 导致状态不一致；
+- 维护 `chatMessages` 聊天流（上限 100 条）：用户消息来自 `chat` 广播，系统消息由既有 WS 事件在前端派生并按 `level` 着色（success 绿 / info 蓝 / warning 橙 / danger 红），发送走 REST（`POST /api/rooms/:id/chat`）。
 
 **onlineRoomStore**（全局等待房间）：
 
@@ -448,8 +453,11 @@ defineStore('ui', () => {
 - **死棋标记**：双停手后出现，用户标记死棋 → 确认 → 弹出 GameOverModal
 - **Toast 通知**：右上角固定定位，success/error/warning/info 四种类型，3 秒自动消失
 - **联机成员卡片**：展示房主/访客昵称、执子颜色与在线状态（数据来自 `snapshot.players` 与增量事件）
+- **对局聊天**（`ChatPanel`）：宽屏（≥1280px）与成员列表一起置于**棋盘左侧栏**，中等屏（1024–1279px）留在右侧栏，竖屏通过顶栏聊天图标唤起底部弹层（`MobileChatSheet`）。消息区**固定高度**（侧栏 `h-56`、弹层 `h-[38vh]`），无消息时保持空白占位不坍缩
+- **竖屏聊天入口**：聊天图标位于操作菜单按钮左侧，收到**对方**发言且弹层收起时右上角显示红点，打开即清除；弹层监听 `visualViewport`，输入时整体上移到软键盘上沿，保证边输入边看消息
+- **联机成员列表**（`OnlineMembersCard`）：昵称 / 执子颜色 / 在线状态；宽屏时与聊天同列放在棋盘左侧，小屏仍在右侧栏，组件复用同一份实现
 - **联机等待阶段**：访客显示「准备」、房主显示「开始棋局」（访客已准备才可用）；`auto_start` 房间准备后自动开局
-- **联机终局面板**：显示胜负文案，支持**双方**发起「再来一局」邀请；被邀请方显示「同意/拒绝」，拒绝后可再次发起
+- **联机终局面板**：显示胜负文案，支持**双方**发起「再来一局」或「再来一局（黑白互换）」；被邀请方看到的文案带换边标注，显示「同意/拒绝」，拒绝后可再次发起
 - **解散弹窗**：收到 `room_closed` 后提示「房间已解散」，点击确定返回大厅
 - **URL 刷新恢复**：对局页 URL 为 `/game?room=<id>`，刷新后按房间状态恢复；房间不存在/已终局则提示并回大厅
 - **联机模式限制**：`GameControls` / `MobileControlsSheet` 通过 `online` prop 隐藏「新局」「开启模拟」
@@ -489,13 +497,13 @@ interface SavedGame {
 
 **数据库表结构**：
 
-| 序号 | 表名          | 说明             | 关键字段                                                                                                                                                                 |
-| ---- | ------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 1    | `profiles`    | 用户扩展信息     | `id → auth.users`, `username`, `avatar_url`, `rating(1200)`                                                                                                              |
-| 2    | `rooms`       | 对局房间         | `host_id`, `guest_id`, `board_size(9/13/19)`, `status(room_status)`, `host_color(black/white)`, `auto_start`, `guest_ready`, `rematch_requested_by`                      |
-| 3    | `moves`       | 落子记录         | `id(bigint)`, `room_id`, `player_id`, `color(stone_color)`, `x/y`（停手为 null）, `step`, `is_pass`；唯一索引 `(room_id, step)`                                          |
-| 4    | `games`       | 已结束联机对局   | `room_id`, `black_id`, `white_id`, `winner_id`, `board_size`, `result(game_result)`, `komi(6.5)`, `sgf_data`, `game_data(jsonb)`, `move_count`, `started_at`, `ended_at` |
-| 5    | `saved_games` | 本地/AI 棋局快照 | `user_id`, `type(local/ai)`, `name`, `note`, `board_size`, `game_data`, `total_moves`, `difficulty`, `user_color`, `deleted_at`                                          |
+| 序号 | 表名          | 说明             | 关键字段                                                                                                                                                                   |
+| ---- | ------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1    | `profiles`    | 用户扩展信息     | `id → auth.users`, `username`, `avatar_url`, `rating(1200)`                                                                                                                |
+| 2    | `rooms`       | 对局房间         | `host_id`, `guest_id`, `board_size(9/13/19)`, `status(room_status)`, `host_color(black/white)`, `auto_start`, `guest_ready`, `rematch_requested_by`, `rematch_swap_colors` |
+| 3    | `moves`       | 落子记录         | `id(bigint)`, `room_id`, `player_id`, `color(stone_color)`, `x/y`（停手为 null）, `step`, `is_pass`；唯一索引 `(room_id, step)`                                            |
+| 4    | `games`       | 已结束联机对局   | `room_id`, `black_id`, `white_id`, `winner_id`, `board_size`, `result(game_result)`, `komi(6.5)`, `sgf_data`, `game_data(jsonb)`, `move_count`, `started_at`, `ended_at`   |
+| 5    | `saved_games` | 本地/AI 棋局快照 | `user_id`, `type(local/ai)`, `name`, `note`, `board_size`, `game_data`, `total_moves`, `difficulty`, `user_color`, `deleted_at`                                            |
 
 > 注：原 `ai_games` 表已并入 `saved_games`（以 `type = 'ai'` 区分），不再单独建表。
 
@@ -514,9 +522,9 @@ interface SavedGame {
 - **自动触发器**：新用户注册 → 自动创建 `profiles` 记录；`updated_at` 自动维护
 - **实时通道**：联机实时通道为 **BFF WebSocket**（`/api/rooms/:id/ws`），落子写库后由进程内 `room-pool` 直接向房间连接广播；**Supabase Realtime 已不再使用**，`moves` 表曾加入 `supabase_realtime` publication 的配置不再需要（可保留不删）
 - **房间状态机**：`rooms.status` 为枚举 `room_status`，取值 `waiting → playing → finished | aborted`，由 BFF 层管控
-- **开局准备**：`auto_start` 语义为「访客准备后自动开局」；`guest_ready` 记录访客是否已准备；`rematch_requested_by` 记录当前再来一局邀请的发起者
+- **开局准备**：`auto_start` 语义为「访客准备后自动开局」；`guest_ready` 记录访客是否已准备；`rematch_requested_by` 记录当前再来一局邀请的发起者；`rematch_swap_colors` 记录该邀请是否要求黑白互换（同意即生效并复位）
 - **房间去重**：同一房主最多一个 `waiting` 房间（部分唯一索引 + 创建接口幂等复用）
-- **断线宽限**：对局中 WS 连接断开后进入 30 秒宽限期，期间重连则增量续传（`lastStep` 补拉），超时置 `aborted` 并广播 `player_left` / `game_end`（**不判负**，与主动退出区分）
+- **断线宽限（两段式）**：WS 断开后先等 **5 秒**广播 `player_left`（对端成员卡片变「未连接」，房间阶段不变），再等 **15 秒**（共 20 秒）仍无连接才判定踢出：`waiting` 释放访客座位、`playing` 置 `aborted` 并广播 `game_end`（**不判负**，与主动退出区分）。期间重连会取消后续定时器，按 `lastStep` 续传并广播 `player_joined{reconnect:true}` 把在线标记刷回
 - **主动退出**：对局中调用 `POST /leave` 视为认输，归档 `games`（`result=resign`）并结束对局
 - **工具函数**：`is_room_participant(room_id, user_id)` — 供 BFF 服务端判断房间归属
 - **软删除墓碑**：`saved_games` 删除仅标记 `deleted_at`，不物理删除，避免多端同步时已删数据被云端"复活"
@@ -567,21 +575,27 @@ GameView.vue
 [落子]       用户交互（落子/停手/认输）→ POST /api/rooms/:id/moves → BFF 用 GoGame 重放棋谱裁决
              → 写 moves → room-pool.broadcast(move_client)
     ↓        对手 WS 收到 move_client → 棋盘更新（applyExternalMove）
+[聊天]       任一方 POST /api/rooms/:id/chat（长度 1–200 + 300ms 节流 + 参与者校验）
+             → room-pool.broadcast(chat) → 双方聊天面板追加（无本地回显，终局后仍可聊）
 [终局]       双停手/认输/主动退出 → 归档 games（result 枚举）→ rooms.status=finished → 广播 game_end
     ↓
-[再来一局]   POST /:id/rematch/request → 对方在线：广播 rematch_invited，等待 accept/decline
-             对方同意：删除 moves、置 playing、广播 rematch + game_started
-             对手离线：房主侧清空座位并回到 waiting（rematch.reopened）；访客侧 409「房主已离开」
+[再来一局]   POST /:id/rematch/request { swapColors } → 对方在线：写 rematch_requested_by + rematch_swap_colors，
+             广播 rematch_invited（含 swapColors），等待 accept/decline
+             对方同意：删除 moves、置 playing；swapColors=true 时翻转 host_color，
+             广播 rematch（含 hostColor）+ game_started
+             对手离线：房主侧清空座位并回到 waiting（rematch.reopened，不换边）；访客侧 409「房主已离开」
     ↓
-[解散/清理]  房主解散等待房间：广播 room_closed → 删除房间 → closeRoom 关闭连接
-             断线：30s 宽限，超时置 aborted（不判负）；定时任务清理超 30 分钟的 waiting/finished/aborted 房间
+[解散/清理]  房主解散等待房间：先删除房间（失败见下方外键兜底）→ 广播 room_closed → closeRoom 关闭连接
+             外键兜底：房间已被 games.room_id 引用时（对局结束后「再来一局」重新开放的房间），
+             不物理删除，改为置 status=finished 并清空座位/邀请字段，房间随即从大厅消失；
+             断线：5s 后标未连接、20s 后踢出（超时置 aborted，不判负）；定时任务清理超 30 分钟的 waiting/finished/aborted 房间
 ```
 
 - **单向数据流**：State → View → Action → State
 - **引擎与 UI 分离**：GoGame（纯逻辑） → gameStore（Pinia 桥接） → Vue 组件（响应式渲染）
 - **本地持久化**：gameStore.serialize() ↔ GameStorage（IndexedDB）
 - **云端持久化**：fetch BFF API → createClient(c) → Supabase（PostgreSQL）
-- **实时通道**：BFF WebSocket（`/api/rooms/:id/ws`），由 BFF 自产自播（snapshot / move_client / player_joined / player_left / game_started / game_end / room_closed / rematch / player_ready / rematch_invited / rematch_declined），前端经 `@go-game/network` 消费
+- **实时通道**：BFF WebSocket（`/api/rooms/:id/ws`），由 BFF 自产自播（snapshot / move_client / player_joined / player_left / game_started / game_end / room_closed / rematch / player_ready / rematch_invited / rematch_declined / chat），前端经 `@go-game/network` 消费
 
 ## 7. GoBoard Canvas 渲染架构
 
@@ -689,8 +703,9 @@ Vite 通过 `resolve.alias` 直接引用各包源码目录，开发时无需预�
   └─ 对手离线：房主「再来一局」退化为清空座位并重开房间（waiting）；访客侧 409「房主已离开」
     ↓
 [解散/断线/清理]
-  ├─ 房主解散等待房间 → 广播 room_closed → 删除房间 → closeRoom 关闭连接
-  ├─ 断线 30s 宽限：超时置 aborted，不判负；等待阶段访客断线清空座位
+  ├─ 房主解散等待房间 → 删除房间（被 games 引用时改为置 finished）→ 广播 room_closed → closeRoom 关闭连接
+  ├─ 断线两段式：5s 广播 player_left（标未连接，阶段不变）；20s 踢出（waiting 释放座位 / playing 置 aborted，不判负）
+  └─ 宽限内重连：取消定时器 + 广播 player_joined{reconnect:true}，对端在线标记自愈
   └─ 定时清理：每 60s 删除创建超过 30 分钟的 waiting/finished/aborted 房间（不碰 playing）
 ```
 

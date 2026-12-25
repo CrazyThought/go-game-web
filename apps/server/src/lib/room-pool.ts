@@ -11,8 +11,17 @@
  */
 import type { WSContext } from 'hono/ws';
 
-/** 断线宽限时长（毫秒）：断线后若在该时长内未重连，则判定为永久离开 */
-export const GRACE_TIMEOUT_MS = 30_000;
+/**
+ * 断线后广播「未连接」的宽限时长（毫秒）。
+ * 短暂抖动（刷新、切网）不应立刻告诉对端「对手掉线」，先给 5 秒自愈窗口。
+ */
+export const GRACE_OFFLINE_MS = 5_000;
+
+/**
+ * 断线后判定永久离开（踢出）的时长（毫秒），在未连接广播之后再等 15 秒。
+ * 到期仍未重连时由调用方释放座位或中止对局，避免对手长期看着一个「未连接」的空位。
+ */
+export const GRACE_KICK_MS = 20_000;
 
 /** 心跳发送间隔（每分钟一次，与任务约定一致） */
 const HEARTBEAT_INTERVAL_MS = 60_000;
@@ -34,8 +43,16 @@ export interface RoomConnection {
 /** roomId -> 该房间当前的连接集合 */
 const roomConnections = new Map<string, Set<RoomConnection>>();
 
-/** 断线宽限定时器：`${roomId}:${userId}` -> timer（同用户在房间内共享一个宽限槽） */
-const graceTimers = new Map<string, NodeJS.Timeout>();
+/** 断线宽限的两段定时器：先广播未连接，再判定踢出 */
+interface GraceTimers {
+  /** 5 秒后触发：广播 player_left，仅把成员标为未连接 */
+  offline: NodeJS.Timeout;
+  /** 20 秒后触发：判定永久离开，释放座位或中止对局 */
+  kick: NodeJS.Timeout;
+}
+
+/** 断线宽限定器：`${roomId}:${userId}` -> 两段定时器（同用户在房间内共享一个宽限槽） */
+const graceTimers = new Map<string, GraceTimers>();
 
 /** 构造断线宽限定时器的 key（保证同一用户重连时能命中并取消旧定时器） */
 function graceKey(roomId: string, userId: string): string {
@@ -125,9 +142,10 @@ export function closeRoom(roomId: string, code = 4001, reason = 'room closed'): 
 
   // 宽限定器的 key 形如 `${roomId}:${userId}`，按前缀遍历清理该房间的全部定时器
   const prefix = `${roomId}:`;
-  for (const [key, timer] of graceTimers) {
+  for (const [key, timers] of graceTimers) {
     if (key.startsWith(prefix)) {
-      clearTimeout(timer);
+      clearTimeout(timers.offline);
+      clearTimeout(timers.kick);
       graceTimers.delete(key);
     }
   }
@@ -139,30 +157,44 @@ export function touch(conn: RoomConnection): void {
 }
 
 /**
- * 注册断线宽限定时器：同一用户重复注册会先取消旧定时器（即重连即取消宽限）。
+ * 注册两段式断线宽限：同一用户重复注册会先取消旧定时器（即重连即取消宽限）。
+ *
+ * 为什么分两段：socket 关闭可能只是刷新/切网，立即广播会把「马上回来」误报成永久离开；
+ * 但也不能一直不告知对端，否则对手会对着一个看似在线的空位操作。
+ * 因此 5 秒后先广播「未连接」（可重连恢复），再等 15 秒仍无连接才执行踢出逻辑（不可逆）。
+ *
  * @param roomId 房间 id
  * @param userId 断线用户 id
- * @param onTimeout 超时回调，由调用方实现断线处理（如将房间置为 aborted 并广播）
+ * @param handlers 两段回调：onOffline 广播未连接，onKick 释放座位/中止对局
  */
 export function scheduleGrace(
   roomId: string,
   userId: string,
-  onTimeout: () => void | Promise<void>,
+  handlers: { onOffline: () => void; onKick: () => void | Promise<void> },
 ): void {
   cancelGrace(roomId, userId);
-  const timer = setTimeout(() => {
-    graceTimers.delete(graceKey(roomId, userId));
-    void onTimeout();
-  }, GRACE_TIMEOUT_MS);
-  graceTimers.set(graceKey(roomId, userId), timer);
+  const key = graceKey(roomId, userId);
+
+  const offline = setTimeout(() => {
+    // 只触发未连接广播：踢出定时器继续保留，期间重连会由 cancelGrace 一并清掉
+    handlers.onOffline();
+  }, GRACE_OFFLINE_MS);
+
+  const kick = setTimeout(() => {
+    graceTimers.delete(key);
+    void handlers.onKick();
+  }, GRACE_KICK_MS);
+
+  graceTimers.set(key, { offline, kick });
 }
 
-/** 取消断线宽限定时器（用户成功重连时调用） */
+/** 取消该用户的两段断线宽限定时器（用户成功重连时调用） */
 export function cancelGrace(roomId: string, userId: string): void {
   const key = graceKey(roomId, userId);
-  const timer = graceTimers.get(key);
-  if (timer) {
-    clearTimeout(timer);
+  const timers = graceTimers.get(key);
+  if (timers) {
+    clearTimeout(timers.offline);
+    clearTimeout(timers.kick);
     graceTimers.delete(key);
   }
 }

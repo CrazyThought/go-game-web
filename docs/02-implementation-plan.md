@@ -65,6 +65,8 @@ pnpm build
 - [x] 联机对局页（`onlineGameStore`）：准备 / 开始棋局、成员卡片与在线状态、终局再来一局（双向邀请）、解散弹窗
 - [x] 联机刷新恢复：对局页 URL 为 `/game?room=<id>`，刷新后按房间状态恢复，房间不存在/已终局回大厅
 - [x] 联机时隐藏「新局」「开启模拟」（`GameControls` / `MobileControlsSheet` 的 `online` prop）
+- [x] 联机聊天（`ChatPanel`）：用户消息左右气泡 + 系统事件彩色播报（加入/准备/开局/终局/邀请/拒绝/重开/离开/解散/换边），REST 上报 + WS 广播，上限 100 条、300ms 节流、终局后可继续聊
+- [x] 联机聊天布局：宽屏（xl）左侧栏承载「成员列表 + 聊天」（`OnlineMembersCard` + `ChatPanel`），中等屏两者留在右侧栏；竖屏在操作菜单按钮左侧加聊天图标，唤起 `MobileChatSheet`，监听 `visualViewport` 随软键盘上移，未读时图标右上角红点；顶栏状态徽章位置保持不变；消息区固定高度（`h-56` / `h-[38vh]`），无消息不坍缩
 
 ### 3.2 BFF 服务端（Hono）
 
@@ -78,11 +80,15 @@ pnpm build
 - [x] **auth 认证四接口**：register / login / logout / me（见 3.2.1）
 - [x] **邮箱验证回调**：`GET /api/auth/callback`（PKCE 会话换取，见 3.2.2）
 - [x] **联机房间接口（全量）**：列表 / 创建 / 详情 / 加入 / 准备 / 开始 / 再来一局（request/accept/decline）/ 离开 / 落子 + `GET /:id/ws` WebSocket 实时通道
-- [x] **房间运行时**（`lib/room-pool.ts`）：进程内连接池、`broadcast` 广播、`closeRoom` 关闭连接、断线宽限 30s、应用层心跳（60s 检测）
+- [x] **房间运行时**（`lib/room-pool.ts`）：进程内连接池、`broadcast` 广播、`closeRoom` 关闭连接、断线宽限两段式（5s 未连接 / 20s 踢出）、应用层心跳（60s 检测）
 - [x] **房间清理**（`lib/room-cleanup.ts`）：每 60s 删除创建超过 30 分钟的 `waiting / finished / aborted` 房间，不触碰 `playing`
 - [x] **终局归档**：双停手 / 认输 / 主动退出写入 `games`（`result` 枚举），含 SGF 与 `game_data` 快照
 - [x] **再来一局**：房主与访客均可发起邀请（`rematch_requested_by`），对方同意后清空落子直接开新局；对手离线时房主重开为 `waiting`
+- [x] **再来一局换边**：发起方可在「再来一局」与「再来一局（黑白互换）」中二选一（`rematch_swap_colors` 随邀请落库），被邀请方看到对应文案后同意才生效；同意时翻转 `host_color` 并广播 `rematch.hostColor`；对手离线重开分支不换边
 - [x] **房间去重**：同一房主最多一个 `waiting` 房间（部分唯一索引 + 创建接口幂等）
+- [x] **聊天接口**：`POST /api/rooms/:id/chat`（`requireUser` + 参与者校验 + 长度 1–200 + 每用户每房间 300ms 节流），成功后广播 `chat` 事件（`userId` / `username` / `text` / `at`）；不校验房间状态，终局后可继续聊
+- [x] **断线重连自愈**：`onOpen` 广播 `player_joined{reconnect:true}`（前端只刷新在线标记，不重置准备状态）；断线宽限拆两段——5s 广播 `player_left` 只标未连接，20s 才释放访客座位/中止对局，避免「刷新页面即误报对手已离开」与「未连接与踢出同时发生」
+- [x] **房间删除外键兜底**：`games.room_id` 未配置级联，删除已归档房间会报 23503；解散等待房间改为「先删、冲突则置 `finished`」，`player_left` 类的收尾不再先广播后失败；定时清理先排除被 `games` 引用的房间并先删 `moves`
 
 > 说明：迁移到 Hono 后已移除 `next`、`react`、`react-dom`、`eslint-config-next` 依赖，改用 `apps/server` 独立的 `eslint.config.mjs`（替代原 `next lint`）；BFF 不再产出浏览器 bundle，原浏览器端 Supabase 客户端 `lib/supabase/client.ts` 一并删除。
 
@@ -265,13 +271,13 @@ Vite 通过 `resolve.alias` 直接引用各包源码目录，开发时无需预�
 
 ### 表结构总览
 
-| 表名          | 说明             | 主键/引用                         | 核心字段                                                                                                                                                      |
-| ------------- | ---------------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `profiles`    | 用户扩展信息     | `id → auth.users`                 | `username`, `avatar_url`, `rating(1200)`                                                                                                                      |
-| `rooms`       | 对局房间         | `id UUID`                         | `host_id`, `guest_id`, `board_size(9/13/19)`, `status(room_status)`, `host_color(black/white)`, `auto_start`, `guest_ready`, `rematch_requested_by`           |
-| `moves`       | 落子记录         | `id BIGINT`, `room_id → rooms`    | `player_id`, `color(stone_color)`, `x/y`（停手为 null）, `step`, `is_pass`；唯一索引 `(room_id, step)`                                                        |
-| `games`       | 已结束联机对局   | `id UUID`, `room_id → rooms`      | `black_id`, `white_id`, `winner_id`, `board_size`, `result(game_result)`, `komi(6.5)`, `sgf_data`, `game_data(jsonb)`, `move_count`, `started_at`, `ended_at` |
-| `saved_games` | 本地/AI 棋局快照 | `id UUID`, `user_id → auth.users` | `type(local/ai)`, `name`, `note`, `board_size`, `game_data(jsonb)`, `total_moves`, `difficulty(1-4)`, `user_color`, `deleted_at`                              |
+| 表名          | 说明             | 主键/引用                         | 核心字段                                                                                                                                                                   |
+| ------------- | ---------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `profiles`    | 用户扩展信息     | `id → auth.users`                 | `username`, `avatar_url`, `rating(1200)`                                                                                                                                   |
+| `rooms`       | 对局房间         | `id UUID`                         | `host_id`, `guest_id`, `board_size(9/13/19)`, `status(room_status)`, `host_color(black/white)`, `auto_start`, `guest_ready`, `rematch_requested_by`, `rematch_swap_colors` |
+| `moves`       | 落子记录         | `id BIGINT`, `room_id → rooms`    | `player_id`, `color(stone_color)`, `x/y`（停手为 null）, `step`, `is_pass`；唯一索引 `(room_id, step)`                                                                     |
+| `games`       | 已结束联机对局   | `id UUID`, `room_id → rooms`      | `black_id`, `white_id`, `winner_id`, `board_size`, `result(game_result)`, `komi(6.5)`, `sgf_data`, `game_data(jsonb)`, `move_count`, `started_at`, `ended_at`              |
+| `saved_games` | 本地/AI 棋局快照 | `id UUID`, `user_id → auth.users` | `type(local/ai)`, `name`, `note`, `board_size`, `game_data(jsonb)`, `total_moves`, `difficulty(1-4)`, `user_color`, `deleted_at`                                           |
 
 ### RLS 安全矩阵
 
@@ -294,7 +300,7 @@ Vite 通过 `resolve.alias` 直接引用各包源码目录，开发时无需预�
 - `host_id <> guest_id`
 - `rooms.host_color IN ('black', 'white')`（默认 `'black'`，房主执子色，guest 恒为相反色）
 - `rooms.status` 为枚举 `room_status`，取值 `waiting / playing / finished / aborted`（状态机 `waiting → playing → finished | aborted`，由 BFF 层管控）
-- `rooms.auto_start` 默认 `false`，语义为「访客准备后自动开局」；`guest_ready` 记录访客是否已准备；`rematch_requested_by` 记录再来一局邀请发起者
+- `rooms.auto_start` 默认 `false`，语义为「访客准备后自动开局」；`guest_ready` 记录访客是否已准备；`rematch_requested_by` 记录再来一局邀请发起者；`rematch_swap_colors` 记录该邀请是否要求黑白互换（同意即生效，处理后复位 `false`）
 - 部分唯一索引：同一 `host_id` 最多一个 `status='waiting'` 的房间（配合创建接口幂等，冲突码 23505 回查复用）
 - `moves (room_id, step)` 唯一索引（防止并发重复落子，冲突时接口返回 409）
 - `moves.x BETWEEN 0 AND 18`，`moves.y BETWEEN 0 AND 18`；停手行 `x/y` 为 `null`
@@ -311,7 +317,7 @@ Vite 通过 `resolve.alias` 直接引用各包源码目录，开发时无需预�
 
 ### 建表 SQL（参考）
 
-> 本次变更核心：新增 `saved_games` 表（统一承载本地保存与 AI 棋局快照），并为 `games` 表补充 `game_data(jsonb)` 快照字段。
+> 本次变更核心：新增 `saved_games` 表（统一承载本地保存与 AI 棋局快照），并为 `games` 表补充 `game_data(jsonb)` 快照字段；`rooms` 表补充 `rematch_swap_colors` 以支持「再来一局（黑白互换）」。
 
 ```sql
 -- 通用 updated_at 触发器函数（若尚未存在）
@@ -377,6 +383,22 @@ create policy "saved_games_delete_own"
 -- games 表补充 game_data(jsonb)（若已按旧文档建表）
 alter table public.games
   add column if not exists game_data jsonb;
+
+-- rooms 表补充 rematch_swap_colors：再来一局邀请是否要求黑白互换（同意后翻转 host_color 并复位）
+alter table public.rooms
+  add column if not exists rematch_swap_colors boolean not null default false;
+
+comment on column public.rooms.rematch_swap_colors is
+  '再来一局邀请是否要求黑白互换；同意后按此翻转 host_color，处理后复位为 false';
+
+-- 【可选】让 rooms 可被真正回收：把 games.room_id 改为可空 + 删除时置空
+-- 现状：games.room_id 为 NOT NULL 且外键未配置级联，房间一旦被对局归档引用就无法删除，
+-- 服务端已做代码兜底（改为置 status=finished）。若希望定时清理能回收这些房间，执行：
+-- alter table public.games alter column room_id drop not null;
+-- alter table public.games drop constraint if exists games_room_id_fkey;
+-- alter table public.games
+--   add constraint games_room_id_fkey foreign key (room_id)
+--   references public.rooms(id) on delete set null;
 ```
 
 ## 9. 构建与部署
@@ -401,15 +423,16 @@ alter table public.games
 
 ### 10.2 聊天
 
-- **协议预留**：`chat` / `chat_message` 事件类型已预留（`sendChat` / `ChatMessage` 均已定义，当前为占位实现，不实际发送）。
-- **落地路径**：MVP 阶段可先在 BFF 内存中转发（不入库，房间生命周期结束即清）；后续需要历史记录时新建 `chat_messages` 表（`room_id`、`sender_id`、`content`、`created_at`）。
+- **内存版已实现**：上行 `POST /api/rooms/:id/chat`（REST，与落子同口径），服务端校验长度/频率后经 `room-pool.broadcast` 下发 `chat` 事件；前端 `ChatPanel` 展示，未连接时禁用输入，终局后可继续聊。
+- **系统消息**：不在服务端落地，由前端按既有 WS 事件（join/ready/start/end/rematch/left/closed）派生为彩色小字，避免双来源与额外协议。
+- **待做（需要历史时）**：新建 `chat_messages` 表（`room_id`、`sender_id`、`content`、`created_at`），进房时按时间倒序拉取最近 N 条；同时补保留/清理策略（可挂到 `room-cleanup`）。
 
 ### 10.3 观战 / 匹配 / 排位 / 私密房
 
 - **观战**：当前 WS 的 `snapshot` / `move_client` 广播天然支持第三方只读连接，后续只需放开「非参与者可订阅」的鉴权并新增观战者身份标识。
 - **匹配 / 排位**：`profiles.rating`（默认 1200）字段已就绪，可在此基础上实现匹配队列与 Elo 更新；`games` 表已记录 `winner_id` 支撑战绩统计。
 - **邀请码 / 私密房**：在 `rooms` 表新增 `invite_code` / `visibility` 字段，房间列表与加入接口按可见性过滤即可。
-- **再来一局（已实现）**：房主与访客均可发起邀请（`rematch_requested_by`），对方同意后清空落子直接开新局；换边尚未实现，后续可复用 `host_color` 反转 + 新建 `rooms` 记录的流程。
+- **再来一局（已实现）**：房主与访客均可发起邀请（`rematch_requested_by`），对方同意后清空落子直接开新局；**换边（已实现）**：发起时可选「再来一局」或「再来一局（黑白互换）」，标记随邀请落库（`rematch_swap_colors`），被邀请方看到对应文案后同意才翻转 `host_color`；对手离线重开房间的分支不换边。
 
 ### 10.4 多实例演进
 

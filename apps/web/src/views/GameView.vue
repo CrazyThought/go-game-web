@@ -21,6 +21,9 @@ import GameOverModal from '../components/modals/GameOverModal.vue';
 import NewGameConfirm from '../components/modals/NewGameConfirm.vue';
 import ExitConfirmModal from '../components/modals/ExitConfirmModal.vue';
 import MobileControlsSheet from '../components/game/MobileControlsSheet.vue';
+import MobileChatSheet from '../components/game/MobileChatSheet.vue';
+import OnlineMembersCard from '../components/game/OnlineMembersCard.vue';
+import ChatPanel from '../components/game/ChatPanel.vue';
 import BaseModal from '../components/BaseModal.vue';
 
 useKeyboard();
@@ -65,6 +68,8 @@ const {
   rematchRequestedBy: onlineRematchRequestedBy,
   // 当前房间行（终局「再来一局」按钮展示棋盘规格用）
   roomInfo: onlineRoomInfo,
+  // 聊天流（用户消息 + 系统播报），由 store 按事件维护
+  chatMessages: onlineChatMessages,
 } = storeToRefs(online);
 
 // 各请求独立的提交中标记：请求期间禁用对应按钮，防止重复提交
@@ -98,6 +103,32 @@ const onlineOpponent = computed(() =>
 
 // 对手是否已离线：仅当成员记录明确为 false 时视为离线，缺失记录不提前禁用按钮
 const isOpponentOffline = computed(() => onlineOpponent.value?.online === false);
+
+// 当前待处理的再来一局邀请是否要求黑白互换：决定邀请双方看到的文案与提示
+const isRematchSwapRequested = computed(() => onlineRoomInfo.value?.rematch_swap_colors === true);
+
+// 移动端聊天弹层是否展开（竖屏通过顶栏聊天图标唤起）
+const chatSheetOpen = ref(false);
+// 聊天未读红点：仅在弹层收起且收到「对方发言」时点亮，打开弹层即清除
+const chatUnread = ref(false);
+
+watch(
+  () => onlineChatMessages.value.length,
+  (length, previous) => {
+    if (length <= (previous ?? 0)) return;
+    const latest = onlineChatMessages.value[length - 1];
+    // 系统播报与自己发出的消息不需要红点，只有对方发言才提示
+    if (chatSheetOpen.value || !latest || latest.kind !== 'user') return;
+    if (latest.userId === currentUserId.value) return;
+    chatUnread.value = true;
+  },
+);
+
+/** 打开移动端聊天弹层：进入即视为已读，清除红点 */
+function openChatSheet() {
+  chatSheetOpen.value = true;
+  chatUnread.value = false;
+}
 
 // 房主已离线且当前用户是访客：无法发起邀请，只能返回大厅
 const isHostGoneForGuest = computed(() => !onlineIsHost.value && isOpponentOffline.value);
@@ -329,13 +360,14 @@ function handleExitConfirm() {
 
 /**
  * 终局后发起再来一局邀请（房主/访客均可）。
- * 对手离线时房主该动作会退化为「重新开放房间」，同样由服务端 rematch 事件驱动界面。
+ * @param swapColors 是否要求下一局黑白互换；随邀请一起上报，由对方同意后生效
+ * 对手离线时房主该动作会退化为「重新开放房间」，此时换边无意义，固定传 false。
  */
-async function handleRematch() {
+async function handleRematch(swapColors = false) {
   if (rematchLoading.value) return;
   rematchLoading.value = true;
   try {
-    await online.requestRematch();
+    await online.requestRematch(swapColors);
   } catch (error) {
     uiStore.toast(error instanceof Error ? error.message : '发起再来一局失败', 'error');
   } finally {
@@ -379,6 +411,18 @@ async function handleDeclineRematch() {
     uiStore.toast(error instanceof Error ? error.message : '拒绝再来一局失败', 'error');
   } finally {
     rematchDeclineLoading.value = false;
+  }
+}
+
+/**
+ * 发送聊天消息：请求失败（429 节流 / 400 长度 / 403 非参与者）时以服务端文案提示。
+ * 成功后不做本地回显，消息由服务端 chat 广播统一追加。
+ */
+async function handleSendChat(text: string) {
+  try {
+    await online.sendChat(text);
+  } catch (error) {
+    uiStore.toast(error instanceof Error ? error.message : '发送失败', 'error');
   }
 }
 
@@ -594,6 +638,32 @@ onUnmounted(() => {
                     : '进行中'
             }}
           </span>
+          <!-- 聊天入口（竖屏）：位于操作菜单按钮左侧；有对方发言且未查看时右上角显示红点 -->
+          <button
+            v-if="isMobile && gameStore.playMode === 'online' && !gameStore.isReplayMode"
+            class="relative p-2 text-gray-600 transition-colors hover:text-gray-800"
+            aria-label="打开对局聊天"
+            @click="openChatSheet"
+          >
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              class="h-6 w-6"
+              fill="none"
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+              stroke-width="2"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                d="M8 10h8M8 14h5m-9 6V6a2 2 0 012-2h12a2 2 0 012 2v9a2 2 0 01-2 2H8l-4 4z"
+              />
+            </svg>
+            <span
+              v-if="chatUnread"
+              class="absolute top-1 right-1 h-2 w-2 rounded-full bg-red-500"
+            />
+          </button>
           <button
             v-if="isMobile && !gameStore.isReplayMode"
             class="p-2 text-gray-600 transition-colors hover:text-gray-800"
@@ -618,6 +688,19 @@ onUnmounted(() => {
     <!-- Main Content -->
     <main class="flex-1 w-full p-4">
       <div class="flex flex-col lg:flex-row gap-4">
+        <!-- 宽屏左侧栏：利用棋盘左侧空白，承载成员列表与聊天（xl 以下不渲染） -->
+        <aside
+          v-if="gameStore.playMode === 'online' && !gameStore.isReplayMode"
+          class="hidden xl:flex w-[280px] shrink-0 flex-col gap-4"
+        >
+          <OnlineMembersCard :players="onlinePlayers" :phase="onlinePhase" />
+          <ChatPanel
+            :messages="onlineChatMessages"
+            :my-user-id="currentUserId"
+            :disabled="onlineConnection !== 'open'"
+            @send="handleSendChat"
+          />
+        </aside>
         <!-- Board -->
         <div class="flex-1 min-w-0 flex flex-col items-center gap-3">
           <GoBoard
@@ -676,11 +759,17 @@ onUnmounted(() => {
             <template v-if="onlineRematchRequestedBy !== null">
               <!-- 自己发起：等待对方同意，不可重复提交 -->
               <button v-if="isRematchSentByMe" class="btn-primary" disabled>
-                已发送邀请，等待对方同意
+                {{
+                  isRematchSwapRequested
+                    ? '已发送邀请（下一局黑白互换），等待对方同意'
+                    : '已发送邀请，等待对方同意'
+                }}
               </button>
-              <!-- 对方发起：内联「同意 / 拒绝」 -->
+              <!-- 对方发起：内联「同意 / 拒绝」，换边诉求需在同意前让用户看到 -->
               <template v-else-if="isRematchSentByOpponent">
-                <p class="text-center text-gray-700 font-medium">对方邀请再来一局</p>
+                <p class="text-center text-gray-700 font-medium">
+                  {{ isRematchSwapRequested ? '对方邀请再来一局（黑白互换）' : '对方邀请再来一局' }}
+                </p>
                 <div class="flex gap-2">
                   <button
                     class="btn-primary flex-1"
@@ -706,16 +795,32 @@ onUnmounted(() => {
                 <button class="btn-primary" disabled>再来一局</button>
                 <p class="text-center text-xs text-gray-400">房主已离开，请返回大厅</p>
               </template>
-              <!-- 对手离线时房主动作退化为「重新开放房间」 -->
-              <button v-else class="btn-primary" :disabled="rematchLoading" @click="handleRematch">
-                {{
-                  rematchLoading
-                    ? '发起中…'
-                    : onlineIsHost && isOpponentOffline
-                      ? '重新开放房间（等待新对手）'
-                      : '再来一局'
-                }}
+              <!-- 对手离线时房主动作退化为「重新开放房间」；此刻没有对手可同意，故不提供换边 -->
+              <button
+                v-else-if="onlineIsHost && isOpponentOffline"
+                class="btn-primary"
+                :disabled="rematchLoading"
+                @click="handleRematch(false)"
+              >
+                {{ rematchLoading ? '发起中…' : '重新开放房间（等待新对手）' }}
               </button>
+              <!-- 双方在线：可选本局是否交换黑白，选择结果随邀请发给对方，同意后生效 -->
+              <template v-else>
+                <button
+                  class="btn-primary"
+                  :disabled="rematchLoading"
+                  @click="handleRematch(false)"
+                >
+                  {{ rematchLoading ? '发起中…' : '再来一局' }}
+                </button>
+                <button
+                  class="btn-secondary"
+                  :disabled="rematchLoading"
+                  @click="handleRematch(true)"
+                >
+                  再来一局（黑白互换）
+                </button>
+              </template>
             </template>
           </div>
           <!-- 等待阶段操作：访客准备、房主开始（双方合意后才开局） -->
@@ -750,43 +855,22 @@ onUnmounted(() => {
               </p>
             </template>
           </div>
-          <!-- 对局成员卡片：展示昵称、执子颜色与在线状态（仅联机模式） -->
-          <div v-if="gameStore.playMode === 'online'" class="bg-white rounded-lg shadow p-4">
-            <h3 class="font-bold text-gray-800 text-sm mb-2">对局成员</h3>
-            <ul class="space-y-2">
-              <li
-                v-for="player in onlinePlayers"
-                :key="player.id"
-                class="flex items-center justify-between gap-2 text-sm"
-              >
-                <span class="flex items-center gap-2 min-w-0">
-                  <span
-                    class="w-2.5 h-2.5 rounded-full shrink-0"
-                    :class="
-                      player.color === 'black' ? 'bg-stone-900' : 'bg-white border border-gray-300'
-                    "
-                  />
-                  <span class="truncate text-gray-800">{{ player.username }}</span>
-                  <span class="text-xs text-gray-400 shrink-0">
-                    {{ player.color === 'black' ? '执黑' : '执白' }}
-                  </span>
-                </span>
-                <span
-                  class="text-xs shrink-0"
-                  :class="player.online ? 'text-green-600' : 'text-gray-400'"
-                >
-                  {{ player.online ? '在线' : '未连接' }}
-                </span>
-              </li>
-              <!-- 等待阶段未满员时给出占位提示 -->
-              <li
-                v-if="onlinePhase === 'waiting' && onlinePlayers.length < 2"
-                class="text-xs text-gray-400 py-1"
-              >
-                等待对手加入…
-              </li>
-            </ul>
-          </div>
+          <!-- 对局成员：xl 以上已移至棋盘左侧栏，此处仅中等及以下屏展示 -->
+          <OnlineMembersCard
+            v-if="gameStore.playMode === 'online'"
+            class="xl:hidden"
+            :players="onlinePlayers"
+            :phase="onlinePhase"
+          />
+          <!-- 对局聊天：xl 以上移至棋盘左侧栏；此处仅中等屏（lg）显示，竖屏走顶栏图标 + 底部弹层 -->
+          <ChatPanel
+            v-if="gameStore.playMode === 'online'"
+            class="hidden lg:block xl:hidden"
+            :messages="onlineChatMessages"
+            :my-user-id="currentUserId"
+            :disabled="onlineConnection !== 'open'"
+            @send="handleSendChat"
+          />
           <div class="relative">
             <GameInfo
               :territory="gameStore.gameState.territory"
@@ -951,6 +1035,17 @@ onUnmounted(() => {
         <button class="btn-primary" @click="handleRoomClosedConfirm">确定</button>
       </div>
     </BaseModal>
+
+    <!-- 竖屏聊天弹层：顶栏图标唤起，输入时面板跟随软键盘上移 -->
+    <MobileChatSheet
+      v-if="isMobile && gameStore.playMode === 'online' && !gameStore.isReplayMode"
+      :open="chatSheetOpen"
+      :messages="onlineChatMessages"
+      :my-user-id="currentUserId"
+      :disabled="onlineConnection !== 'open'"
+      @close="chatSheetOpen = false"
+      @send="handleSendChat"
+    />
 
     <MobileControlsSheet
       v-if="isMobile && !gameStore.isReplayMode"

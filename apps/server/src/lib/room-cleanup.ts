@@ -40,17 +40,39 @@ export function startWaitingRoomCleanup(): NodeJS.Timeout {
  *
  * 用 service_role 客户端绕过 RLS（清理动作不绑定具体登录用户）；异常只记录日志，
  * 不向外抛出，避免单个定时任务失败导致进程级未捕获异常。
+ *
+ * 外键兜底：`games.room_id` 引用 `rooms.id` 且未配置级联，直接删除已归档的房间会报 23503。
+ * 这类房间承载历史战绩，必须保留父行，故清理时先排除被 games 引用的房间；
+ * 同时先删落子再删房间，避免 moves 外键未级联时整批删除失败。
  */
 async function cleanOnce(): Promise<void> {
   try {
     const admin = (await createAdminClient()) as SupabaseClient;
     const cutoff = new Date(Date.now() - ROOM_TTL_MS).toISOString();
-    const { data, error } = await admin
+
+    // 先取候选 id：直接 delete 命中外键会让整批操作失败，且日志无法定位具体房间
+    const { data: candidates, error: queryErr } = await admin
       .from('rooms')
-      .delete()
+      .select('id')
       .in('status', ['waiting', 'finished', 'aborted'])
-      .lt('created_at', cutoff)
-      .select('id');
+      .lt('created_at', cutoff);
+    if (queryErr) {
+      console.error('[cleanup] 查询待清理房间失败:', queryErr);
+      return;
+    }
+    const ids = (candidates ?? []).map((row) => row.id as string);
+    if (ids.length === 0) return;
+
+    // 跳过被对局归档引用的房间：删除会触发 games_room_id_fkey 冲突，且历史战绩不应被连带删除
+    const { data: referenced } = await admin.from('games').select('room_id').in('room_id', ids);
+    const referencedIds = new Set((referenced ?? []).map((row) => row.room_id as string));
+    const deletable = ids.filter((id) => !referencedIds.has(id));
+    if (deletable.length === 0) return;
+
+    // 先清落子（moves 外键若未配置 ON DELETE CASCADE，删房间会因引用而失败）
+    await admin.from('moves').delete().in('room_id', deletable);
+
+    const { data, error } = await admin.from('rooms').delete().in('id', deletable).select('id');
 
     if (error) {
       console.error('[cleanup] 清理超时房间失败:', error);
